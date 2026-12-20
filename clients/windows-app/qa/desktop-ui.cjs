@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
         provider: "gemini",
         model: "my-custom-model",
         live_provider: "auto",
-        mode: "drive",
+        mode: tab === "popover" ? "background" : "drive",
         capture_mode: "full-screen",
         live_hotkey: "Ctrl+Space",
         ptt_hotkey: "Alt+Space",
@@ -155,6 +155,25 @@ const assert = require("node:assert/strict");
     await page.getByRole("button", { name: "Approve" }).click();
     await page.keyboard.press("Enter");
     assert.deepEqual(await page.evaluate(() => window.replies), [true]);
+    await page.setViewportSize({ width: 680, height: 196 });
+    await page.goto(url.replace("#", "?modes#") + "popover");
+    await page.getByRole("button", { name: "Choose control mode" }).click();
+    const picker = page.getByLabel("Target app", { exact: true });
+    await picker.waitFor();
+    const notes = page.locator(".ff-mode-note");
+    assert.equal(await notes.count(), 4);
+    for (const item of [...(await notes.all()), picker, page.locator(".ff-modes")]) {
+      assert(
+        await item.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return (
+            r.height > 0 && r.top >= 0 && r.bottom <= innerHeight &&
+            r.left >= 0 && r.right <= innerWidth &&
+            el.scrollHeight <= el.clientHeight + 1
+          );
+        }),
+      );
+    }
     assert.deepEqual(errors, []);
     console.log(theme, "passed");
     await page.close();

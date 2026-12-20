@@ -212,10 +212,72 @@ form.ff-glass-launcher, [data-theme] form.ff-glass-launcher {
 .ff-providers > div > div:nth-child(2) {flex:none;}
 .ff-composer textarea {max-height:100%;}
 .ff-dialog {box-shadow:var(--ff-depth);}
-.ff-modes:has(select) button {padding-block:3px;}
-.ff-modes:has(select) button > div:last-child {display:none;}
+/* Reserve a row for the app picker without hiding the four descriptions. */
+.ff-modes:has(select) {
+  width: min(660px, calc(100vw - 42px));
+}
+.ff-modes:has(select) .ff-mode-choice {
+  padding-block: 4px;
+  line-height: 16px;
+  border-radius: 9px;
+}
+.ff-modes:has(select) .ff-mode-note {
+  font-size: 11px;
+  line-height: 14px;
+  margin-top: 1px;
+}
+.ff-modes:has(select) .ff-target-row {
+  margin-top: 3px;
+  padding-top: 4px;
+}
 .ff-orb button:focus-visible {outline-offset:1px;}
 @media (max-width:785px) {
   .ff-providers > div {padding:12px;}
   .ff-providers .ff-logo-tile {width:32px;height:32px;}
+}
+
+/* Directional lighting on dark cards, with recessed controls and a warm focus edge. */
+[data-theme="dark"] {
+  --ff-card-bg: #242632;
+  --ff-canvas: #12131b;
+  --ff-card-fill: radial-gradient(ellipse 52% 150% at 0% 0%, #a498ff0e, transparent),
+    linear-gradient(116deg, #2b2d3b, #232531 64%, #20222e);
+  --ff-depth: inset 0 1px 0 #ffffff0c, 0 1px 2px #05061180, 0 6px 12px -5px #07081080,
+    0 14px 28px -16px #040510a6;
+  --ff-lift: inset 0 1px 0 #ffffff10, 0 2px 4px #0004, 0 12px 22px -9px #050615aa;
+}
+[data-theme="dark"] :is(.ff-pane .ff-glass-card, .ff-library .ff-routine-form,
+  .ff-timeline > div:not(:first-child), .ff-library aside .space-y-1 > .border) {
+  background: var(--ff-card-fill) !important;
+  border-color: #ffffff1a #ffffff12 #ffffff0c;
+}
+[data-theme="dark"] .ff-pane .ff-glass-card:is(:hover,:focus-within) {
+  border-color: #ffffff30;
+  box-shadow: var(--ff-lift);
+}
+[data-theme="dark"] .ff-providers .ff-glass-card-active {
+  background: radial-gradient(ellipse at top left,#ff8b6521,transparent 85%),var(--ff-card-fill);
+  box-shadow:var(--ff-depth), 0 0 0 1px #ff937dba, 0 5px 24px -8px #ff72513d;
+}
+[data-theme="dark"] .ff-setting-icon {
+  background:linear-gradient(145deg,#613f41,#3d2c36);
+  color:#ffab91;
+  border:1px solid #ffa17c30;
+  box-shadow:inset 0 1px 0 #ffc4ad21, 0 3px 6px #100b1b36;
+}
+[data-theme="dark"] .ff-logo-tile {
+  background:linear-gradient(145deg,#242531,#171822);
+  box-shadow:inset 0 1px 0 #ffffff0b,0 2px 5px #0003;
+}
+[data-theme="dark"] .ff-pane .ff-control:not(:focus) {
+  background:#151620;
+  border-color:#ffffff17 #ffffff17 #ffffff24;
+  box-shadow:inset 0 2px 4px #05061155;
+}
+[data-theme="dark"] .ff-pane [role="switch"][aria-checked="true"] {
+  box-shadow:0 0 12px #ff825d36, inset 0 1px #ffffff4d;
+}
+[data-theme="dark"] .ff-pane[data-page="audio"] select.ff-control {
+  width: 44%;
+  flex-shrink: 0;
 }

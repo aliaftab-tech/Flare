@@ -11,7 +11,7 @@ from urllib.request import urlopen
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-CURRENT = 6
+CURRENT = 7
 PUBLIC_KEY = "4b75ef7f57fd67b678667ec3357ee49762642200f791dad9f894748453d332ec"
 BASE = "https://raw.githubusercontent.com/aliaftab-tech/Flare/windows-preview-downloads/"
 LIMIT = 90 * 1024 * 1024

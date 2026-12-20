@@ -388,8 +388,9 @@ export function Popover() {
                         <button
                           key={m}
                           type="button"
+                          aria-pressed={selected}
                           onClick={() => handleSelectMode(m)}
-                          className="px-2.5 py-1.5 rounded-xl text-left transition-colors ff-hover cursor-pointer"
+                          className="ff-mode-choice px-2.5 py-1.5 rounded-xl text-left transition-colors ff-hover cursor-pointer"
                           style={{
                             background: selected ? "var(--ff-canopy-soft)" : undefined,
                           }}
@@ -402,7 +403,7 @@ export function Popover() {
                               <span className="text-[9.5px]" style={{ color: "var(--ff-hold)" }}>Consent</span>
                             )}
                           </div>
-                          <div className="text-[10.5px] mt-0.5 leading-tight line-clamp-2" style={{ color: "var(--ff-ink2)" }}>
+                          <div className="ff-mode-note text-[10.5px] mt-0.5 leading-tight" style={{ color: "var(--ff-ink2)" }}>
                             {MODE_INFO[m].note}
                           </div>
                         </button>
@@ -412,8 +413,9 @@ export function Popover() {
 
                   {/* Inline Private App picker for Background mode */}
                   {activeMode === "background" && (
-                    <div className="mt-1 pt-1.5 px-1.5 border-t flex items-center gap-1" style={{ borderColor: "var(--ff-hairline)" }}>
+                    <div className="ff-target-row mt-1 pt-1.5 px-1.5 border-t flex items-center gap-1" style={{ borderColor: "var(--ff-hairline)" }}>
                       <select
+                        aria-label="Target app"
                         value={settings?.private_app || ""}
                         onChange={(e) =>
                           updateSettings({
@@ -435,6 +437,7 @@ export function Popover() {
                       </select>
                       <button
                         type="button"
+                        aria-label="Refresh target apps"
                         onClick={() => api.listTargetApps().then(setApps).catch(() => {})}
                         className="p-1 rounded hover:bg-white/10 cursor-pointer"
                         style={{ color: "var(--ff-ink2)" }}
