@@ -622,3 +622,18 @@ def test_continuous_scroll_speed_and_stop():
     assert instant.match("page 2 pe 0.8 ki speed m continuous scroll kr").scale == 0.8
     assert instant.match("youtube m 0.4 ki speed m continuous scroll kr").scale == 0.4
     assert instant.match("scroll band karo").text == "stop"
+
+
+@pytest.mark.parametrize("text", ["scroll", "scroll karo", "scrool kr", "scroll speed m kr",
+                                  "0.8 ki speed mein scroll karo", "next reel", "shorts pe scroll"])
+def test_small_scroll_ignores_sidebar_and_never_starts_auto(text):
+    assert instant.plan(instant.match(text), 900, 600, (30, 50)) == ["scroll 450 300 0 120"]
+
+
+def test_short_video_open_and_previous():
+    lines = instant.plan(instant.match("shorts open kr"), 900, 600)
+    assert lines == ['open "https://www.youtube.com/shorts/"', "move 450 300"]
+    assert instant.plan(instant.feed_step("upar", True), 900, 600) == ["scroll 450 300 0 -120"]
+    assert instant.feed_step("upar", False) is None
+    assert instant.match("lagatar scroll").scale == 0.8
+    assert instant.match("auto scroll 1.2x").scale == 1.2

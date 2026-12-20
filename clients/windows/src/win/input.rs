@@ -247,11 +247,12 @@ fn glide_pointer_to(tx: f64, ty: f64, screen: keys::VirtualScreen, will_click: b
     } else {
         (10.0 + dist.sqrt() * 0.42).round().min(30.0) as usize
     };
-    let base_user = monitor::user_input_count();
+    let base_user = monitor::pointer_epoch();
+    if base_user == u64::MAX { return Err("input monitor unavailable".into()); }
     let flags = keys::MOUSEEVENTF_MOVE | keys::MOUSEEVENTF_ABSOLUTE | keys::MOUSEEVENTF_VIRTUALDESK;
 
     for i in 1..=steps {
-        if monitor::user_input_count() != base_user {
+        if monitor::pointer_epoch() != base_user {
             return Err("interrupted: user took over the mouse".into());
         }
         let t = (i as f64) / (steps as f64);
@@ -278,7 +279,7 @@ fn glide_pointer_to(tx: f64, ty: f64, screen: keys::VirtualScreen, will_click: b
     if will_click {
         // Brief 28 ms landing pause + click animation trigger right on target
         std::thread::sleep(Duration::from_millis(28));
-        if monitor::user_input_count() != base_user {
+        if monitor::pointer_epoch() != base_user {
             return Err("interrupted: user took over the mouse".into());
         }
         notify_ai_pointer(tx.round() as i32, ty.round() as i32, true);
@@ -328,6 +329,7 @@ impl WinInput {
             PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
             _ => None,
         });
+        let before_click = monitor::pointer_epoch();
         let has_click = events.iter().any(|ev| matches!(ev, PlannedEvent::MouseDown { .. }));
         if let Some((mx, my)) = first_move
             && target.is_none()
@@ -360,6 +362,29 @@ impl WinInput {
         );
         self.held_layout.after_batch(&self.held, layout);
         driven?;
+        // Return only after a completed click sequence, never during a drag,
+        // held input, private targeting, or manual takeover.
+        if has_click && target.is_none() && self.held.is_empty()
+            && first_move.is_some() && events.iter().skip(1).all(|e|
+                matches!(e, PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. }))
+        {
+            use windows::Win32::Foundation::RECT;
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+            // SAFETY: read the current foreground window's client rectangle.
+            let window = unsafe { GetForegroundWindow() };
+            let mut rect = RECT::default();
+            if unsafe { GetClientRect(window, &mut rect) }.is_ok() && rect.right > 0 && rect.bottom > 0 {
+                let mut center = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+                // SAFETY: center is a valid mutable point on this thread.
+                if unsafe { ClientToScreen(window, &mut center) }.as_bool()
+                    && monitor::pointer_epoch() == before_click
+                {
+                    // The click already succeeded. A cancelled return must not replay it.
+                    let _ = glide_pointer_to(center.x as f64, center.y as f64, screen, false);
+                }
+            }
+        }
         Ok("hid-events")
     }
 }

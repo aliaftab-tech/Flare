@@ -114,7 +114,7 @@ pub fn scroll_wheel_smooth(delta: i32) {
 
 /// Monotonic count of real user mouse/keyboard input events (ignores Flare's own SendInput).
 pub fn user_input_count() -> u64 {
-    monitor::user_input_count()
+    monitor::pointer_epoch()
 }
 
 /// Register a live callback invoked on every AI mouse glide step (`(x, y, clicking)` in physical pixels).

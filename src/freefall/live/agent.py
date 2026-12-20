@@ -25,7 +25,7 @@ from typing import Any
 
 from PIL import Image, ImageChops
 
-from .. import draw
+from .. import draw, instant
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
@@ -50,7 +50,8 @@ Tools:
   3. To search on YouTube/Google/WhatsApp: chain click @"Search input box", type "query", press enter in ONE act() call so it executes immediately!
   4. To open a chat (e.g. "ahsan ki chat open kr" / "fatima ki chat kholo"): if their name is visible in the left sidebar, click @"<Name> chat in left sidebar". If not visible, chain click @"Search or start a new chat box", type "<Name>", wait 350, then click the result.
   5. Understand English, Urdu, and Roman Urdu naturally; keep replies super brief and act immediately.
-- scroll_continuous(active, direction, speed): start or stop smooth 60 Hz continuous scrolling (e.g. "0.8 speed continuous scroll on YouTube" -> active=true, direction="down", speed=0.8; "stop scrolling" -> active=false).
+- A plain scroll, including "scroll karo" or "speed mein scroll", means ONE small scroll at screen center. Shorts/Reels: one wheel notch per request; up means previous. Never repeat it or scroll the sidebar.
+- scroll_continuous(active, direction, speed): ONLY on explicit continuous/auto/lagatar scroll requests. Speed alone never starts it. Default 0.8. Stop on request.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -325,6 +326,7 @@ class LiveAgent:
         self.last_act_t: float | None = None
         self.agent_text = ""
         self.user_text = ""
+        self.scroll_handled = False
         self.closed = False
         # Full-duplex models (gemini-live-duplex-1) send no `interrupted` and
         # cancel no tool calls: the agent does both when the user talks.
@@ -483,7 +485,7 @@ class LiveAgent:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_after_stop": ev.name})
                 await self._reply(ev, {"ok": False, "error": HEARD_STOP})
                 return
-            t = asyncio.create_task(self._tool(ev))
+            t = asyncio.create_task(self._tool(ev, self.user_text))
             self.tasks.add(t)
             if ev.call_id:
                 self._tool_tasks[ev.call_id] = t
@@ -507,6 +509,8 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
+            if not self.user_text:
+                self.scroll_handled = False
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
@@ -527,6 +531,7 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self.scroll_handled = False
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
@@ -538,6 +543,7 @@ class LiveAgent:
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
+            self.user_text = ""
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
@@ -578,7 +584,7 @@ class LiveAgent:
         await s.stop()
 
     # ------------------------------------------------------------------- tools
-    async def _tool(self, ev: LiveEvent) -> None:
+    async def _tool(self, ev: LiveEvent, transcript: str | None = None) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         handler = {
@@ -591,7 +597,32 @@ class LiveAgent:
             "draw": self.tool_draw,
         }.get(ev.name)
         try:
-            result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
+            spoken = self.user_text if transcript is None else transcript
+            request = instant.feed_step(spoken, getattr(self.s, "video_feed", False)) or instant.match(spoken)
+            feed = request and request.kind == "open" and request.text in instant.VIDEO_FEEDS.values()
+            if ev.name in {"act", "scroll_continuous"} and request and (feed or request.kind in {"scroll", "scroll_continuous"}):
+                if self.scroll_handled:
+                    result = {"ok": True, "note": "Already handled this scroll. Do not repeat."}
+                else:
+                    self.scroll_handled = True
+                    if request.kind == "scroll_continuous":
+                        result = await self.tool_scroll_continuous(request.text != "stop", request.text, request.scale)
+                    else:
+                        await self.s.stop_auto_scroll()
+                        frame = self.s.ring.newest()
+                        if frame is None:
+                            result = {"ok": False, "error": "No screen frame"}
+                        else:
+                            lines = instant.plan(request, frame.width, frame.height)
+                            if feed and self.s.mode != "drive":
+                                lines = lines[:1]
+                            result = await self.tool_act(lines)
+                            if feed and result.get("ok"):
+                                self.s.video_feed = True
+            elif ev.name == "scroll_continuous" and ev.args.get("active") is not False:
+                result = {"ok": False, "error": "Explicit continuous scroll request required."}
+            else:
+                result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)
@@ -638,6 +669,7 @@ class LiveAgent:
         spd = max(0.1, min(4.0, float(speed))) if active else 0.0
         d = "up" if str(direction).lower() == "up" else "down"
         await self.s.emit("computer.scroll.continuous", active=bool(active), direction=d, speed=spd)
+        self.s.auto_scrolling = active
         return {"ok": True, "active": bool(active), "direction": d, "speed": spd}
 
     async def tool_find(self, target: str = "") -> dict:

@@ -271,6 +271,8 @@ class Session:
         self.tasks = TaskStore(next_id=task_ids)
         self.mode = "dry-run"
         self.modes = {"dry-run"}
+        self.auto_scrolling = False
+        self.video_feed = False
         self.consent = False
         self._publish_lock = asyncio.Lock()
         self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
@@ -1116,7 +1118,7 @@ class Session:
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
-            intent = instant.match(
+            intent = instant.feed_step(text, self.video_feed) or instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
@@ -1229,6 +1231,7 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
+            await self.stop_auto_scroll()
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 self.planning = b
@@ -1346,6 +1349,11 @@ class Session:
         p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
+    async def stop_auto_scroll(self):
+        if self.auto_scrolling:
+            self.auto_scrolling = False
+            await self.emit("computer.scroll.continuous", active=False, direction="down", speed=0.0)
+
     def can_scroll_continuously(self):
         return (
             self.mode == "drive"
@@ -1372,6 +1380,7 @@ class Session:
                     direction=intent.text if active else "down",
                     speed=float(intent.scale),
                 )
+                self.auto_scrolling = active
                 self.tasks.note(
                     f"continuous scroll: {intent.text} {intent.scale:.1f}x" if active else "continuous scroll stopped",
                     t.id,
@@ -1381,6 +1390,7 @@ class Session:
                 self.current = None
                 await self.publish_tasks()
                 return
+            await self.stop_auto_scroll()
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
@@ -1391,10 +1401,14 @@ class Session:
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                if intent.kind == "open" and self.mode != "drive":
+                    lines = lines[:1]
                 await self.publish_tasks()
                 await b.raw(lines)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
+                if intent.kind == "open":
+                    self.video_feed = ran and intent.text in instant.VIDEO_FEEDS.values()
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
                 # ignores the event): it is done only when the screen shows it.

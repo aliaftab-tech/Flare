@@ -385,6 +385,8 @@ fn run_loop(
     let mut live_on = false;
     let mut hands_free_on = false;
     let mut vad_speaking = false;
+    let mut noise_floor = 0.02_f32;
+    let mut above_since: Option<Instant> = None;
     let mut vad_speech_started: Option<Instant> = None;
     let mut vad_last_voice: Option<Instant> = None;
     let mut vad_preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(16);
@@ -420,9 +422,24 @@ fn run_loop(
 
     let _ = client.capture_once();
     let mut last_frame = Instant::now();
+    let mut cursor_tick = Instant::now();
+    let mut last_cursor = None;
 
     loop {
         let _ = client.poll_user();
+        // Seed the overlay even before the first AI click, then follow manual movement.
+        if !client.stopped() && cursor_tick.elapsed() >= Duration::from_millis(40) {
+            cursor_tick = Instant::now();
+            if let Ok(pos) = app.cursor_position() {
+                let point = (pos.x.round() as i32, pos.y.round() as i32);
+                if last_cursor != Some(point) {
+                    last_cursor = Some(point);
+                    let _ = app.emit("freefall:cursor", AiCursorEvent {
+                        x: point.0, y: point.1, active: true, clicking: false,
+                    });
+                }
+            }
+        }
 
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
@@ -470,6 +487,8 @@ fn run_loop(
                     // realtime quota dependency!
                     live_on = true;
                     hands_free_on = true;
+                    noise_floor = 0.02;
+                    above_since = None;
                     vad_speaking = false;
                     vad_speech_started = None;
                     vad_last_voice = None;
@@ -585,15 +604,20 @@ fn run_loop(
                     if !hands_free_on {
                         continue;
                     }
-                    const VOICE_START: f32 = 0.075;
-                    const VOICE_KEEP: f32 = 0.045;
+                    // Adapt to steady playback in the room; freeze the estimate during speech.
+                    let start_level = (noise_floor * 1.65 + 0.012).clamp(0.06, 0.65);
+                    let keep_level = (noise_floor * 1.25 + 0.008).clamp(0.04, 0.52);
                     let now = Instant::now();
                     if !vad_speaking {
                         if vad_preroll.len() >= 12 {
                             vad_preroll.pop_front();
                         }
                         vad_preroll.push_back(pcm);
-                        if level >= VOICE_START {
+                        if level < start_level {
+                            above_since = None;
+                            noise_floor += (level - noise_floor) * 0.05;
+                        } else if above_since.get_or_insert(now).elapsed() >= Duration::from_millis(50) {
+                            above_since = None;
                             vad_speaking = true;
                             vad_speech_started = Some(now);
                             vad_last_voice = Some(now);
@@ -608,7 +632,7 @@ fn run_loop(
                         }
                     } else {
                         let _ = client.send_audio(&pcm);
-                        if level >= VOICE_KEEP {
+                        if level >= keep_level {
                             vad_last_voice = Some(now);
                         }
                         let quiet_ms = vad_last_voice
@@ -801,7 +825,7 @@ fn run_loop(
                 if dt >= 0.016 {
                     // speed=1.0 -> ~1080 wheel units/sec (~9 notches/sec, buttery smooth)
                     // speed=0.8 -> ~864 wheel units/sec (ideal YouTube/feed reading speed)
-                    accum += dt * speed * 900.0;
+                    accum += dt.min(0.05) * speed * 900.0;
                     let step = accum.trunc() as i32;
                     if step > 0 {
                         accum -= step as f64;
@@ -1067,6 +1091,11 @@ fn run_loop(
                     }
                     SessionEvent::PointerTarget { x, y, clicking } => {
                         ensure_overlay_visible(&app);
+                        last_cursor = None;
+                        if clicking && settings.mode.to_protocol() == Mode::Drive {
+                            // Native glide already emitted the click and returned to center.
+                            continue;
+                        }
                         let _ = app.emit(
                             "freefall:cursor",
                             AiCursorEvent {
