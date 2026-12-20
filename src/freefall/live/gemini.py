@@ -113,7 +113,24 @@ class GeminiLiveBackend:
         await self.session.send_audio(chunk, sample_rate=self.audio_rate)
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        ok = await self.session.send_frame(frame, wait=False)
+        # Downscale live video stream to max 1024px (quality=62, ~25 KB instead of
+        # 250 KB) so video frames NEVER head-of-line block mic audio packets on the
+        # WebSocket. Full-res frames remain in FrameRing for pixel-exact local OCR/UIA!
+        stream_frame = frame
+        if frame.width > 1024 and frame.jpeg:
+            try:
+                from io import BytesIO
+                from PIL import Image
+
+                with Image.open(BytesIO(frame.jpeg)) as im:
+                    nw = 1024
+                    nh = max(1, round(im.height * nw / im.width))
+                    buf = BytesIO()
+                    im.convert("RGB").resize((nw, nh), Image.Resampling.BILINEAR).save(buf, "JPEG", quality=62)
+                stream_frame = Frame(buf.getvalue(), nw, nh, frame.t, seq=frame.seq)
+            except Exception:
+                stream_frame = frame
+        ok = await self.session.send_frame(stream_frame, wait=False)
         if ok:
             self.frames_sent += 1
         return ok

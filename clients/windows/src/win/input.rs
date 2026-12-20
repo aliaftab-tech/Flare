@@ -70,7 +70,7 @@ impl Drop for CursorRestoreGuard {
             && let Some(pt) = self.saved
         {
             if self.wait_before_restore {
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(4));
             }
             if let Ok(restore) = mouse_move_record(pt.x as f64, pt.y as f64, self.screen) {
                 let _ = send(&[restore]);
@@ -140,10 +140,10 @@ fn glide_ghost_to(tx: f64, ty: f64, will_click: bool) -> Result<(), String> {
     let steps: usize = if dist < 10.0 {
         1
     } else {
-        // Scaled by user's Cursor Speed setting: Fast (~55-100ms), Default (~90-165ms), Slow (~150-260ms).
-        ((8.0 + dist.sqrt() * 0.28) / speed).round().clamp(5.0, 26.0) as usize
+        // Skydive-crisp responsiveness: Fast (~25-45ms), Default (~50-85ms), Slow (~100-155ms).
+        ((5.0 + dist.sqrt() * 0.22) / speed).round().clamp(4.0, 18.0) as usize
     };
-    let step_ms = (9.0 / speed).round().clamp(5.0, 14.0) as u64;
+    let step_ms = (6.0 / speed).round().clamp(3.0, 11.0) as u64;
     let base_user = monitor::pointer_epoch();
 
     // Subtle human-like quadratic Bezier arc (like Skydive's organic cursor path
@@ -275,7 +275,7 @@ fn execute_ghost_pointer(
                     }
                     // Brief hover settle so Chromium/Electron/Win32 updates hit-test before click.
                     if has_click {
-                        std::thread::sleep(Duration::from_millis(8));
+                        std::thread::sleep(Duration::from_millis(4));
                     }
                 }
                 cur_x = x;
@@ -300,7 +300,7 @@ fn execute_ghost_pointer(
                 held.apply(ev);
                 // Short hardware press duration so Win32/Chromium/Electron reliably
                 // fire click handlers before MouseUp and cursor restore.
-                std::thread::sleep(Duration::from_millis(12));
+                std::thread::sleep(Duration::from_millis(6));
             }
             PlannedEvent::MouseUp { button } => {
                 let rec = Record::Mouse {

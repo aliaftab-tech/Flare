@@ -536,6 +536,32 @@ class LiveAgent:
                 elif hasattr(s, "stop"):
                     self.direct_handled = True
                     await s.stop()
+            elif (
+                ev.final
+                and not self.direct_handled
+                and not getattr(s, "voice_paused", False)
+                and getattr(s, "mode", None) == "drive"
+                and self.s.ring.newest() is not None
+            ):
+                # Skydive-speed local voice fast-path: run unambiguous instant commands
+                # ("open WhatsApp", "open Chrome", "new tab", "close tab", "minimize",
+                # "continuous scroll") immediately on final transcript (~80ms) instead of
+                # waiting 1.5s for the cloud model's tool_call roundtrip!
+                req = instant.match(self.user_text, platform=getattr(s, "platform", None))
+                fast_keys = {("control", "t"), ("control", "w"), ("cmd", "down"), ("cmd", "up")}
+                if req and (
+                    req.kind in {"open", "scroll_continuous"}
+                    or (req.kind == "press" and req.keys in fast_keys)
+                ):
+                    self.direct_handled = True
+                    if req.kind == "scroll_continuous":
+                        t = asyncio.create_task(self.tool_scroll_continuous(req.text != "stop", req.text, req.scale))
+                    else:
+                        f_now = self.s.ring.newest()
+                        lines = instant.plan(req, f_now.width, f_now.height)
+                        t = asyncio.create_task(self._run_act(lines, local_center=False))
+                    self.tasks.add(t)
+                    t.add_done_callback(self.tasks.discard)
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -901,15 +927,17 @@ class LiveAgent:
                     return {"ok": False, "done": done, "error": msg}
                 has_open = False
                 await self.s.emit("computer.label.updated", label="Working", detail=None)
-                for line in batch:
+                for idx, line in enumerate(batch):
                     raw_line = line.strip()
                     low_line = raw_line.lower()
                     if low_line.startswith("open "):
                         has_open = True
+                    is_last = idx == len(batch) - 1
+                    next_low = batch[idx + 1].strip().lower() if not is_last else ""
 
                     if verify and self.frame_held(self.s.ring.newest()):
                         return {"ok": False, "done": done, "error": "Screen sharing is on hold."}
-                    if verify and REF.search(raw_line) and await self._fresh_view() is None:
+                    if verify and REF.search(raw_line) and idx == 0 and await self._fresh_view(timeout=0.45) is None:
                         return {"ok": False, "done": done, "error": "No fresh screen. Wait for user input."}
                     if local_center:
                         resolved, err = await self._resolve_line(raw_line, local_center=True)
@@ -930,10 +958,16 @@ class LiveAgent:
                     verb = low_line.split()[0]
                     if self.resolver is not None and hasattr(self.resolver, "invalidate_cache"):
                         self.resolver.invalidate_cache()
-                    if verify and verb in {"open", "scroll", "click", "double", "drag", "press", "type"}:
+                    # Fast chained execution (like Skydive): don't burn 650ms waiting for a
+                    # frame diff between `click` -> `type` -> `press enter` inside one batch!
+                    # Always verify `open`, `scroll`, or the final line of a batch.
+                    needs_verify = verify and verb in {"open", "scroll", "click", "double", "drag", "press", "type"} and (
+                        is_last or verb in {"open", "scroll"} or not next_low.startswith(("type ", "press "))
+                    )
+                    if needs_verify:
                         self.refs.clear()
                         changed = verb in {"open", "scroll"}
-                        view = await self._fresh_view(changed=changed, timeout=1.1 if changed else 0.65)
+                        view = await self._fresh_view(changed=changed, timeout=0.95 if changed else 0.45)
                         if view is None:
                             self.direct_handled = True
                             await self.s.emit("computer.label.updated", label="Listening", detail=None)
@@ -941,6 +975,9 @@ class LiveAgent:
                                 "ok": False, "done": done, "unconfirmed": True,
                                 "error": "Action sent once. Screen result unconfirmed. Stop and do not retry.",
                             }
+                    elif verify and verb in {"click", "double"} and next_low.startswith(("type ", "press ")):
+                        # Crisp 25ms OS focus settle before typing into the clicked field.
+                        await asyncio.sleep(0.025)
                 if has_open:
                     await self.s.emit("computer.label.updated", label="Listening", detail=None)
                     return {"ok": True, "done": done, "note": "Open sent once. Check the target before continuing."}
