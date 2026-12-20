@@ -287,9 +287,9 @@ class LiveAgent:
         *,
         crop_below: float = 0.3,
         keepalive_s: float = 60.0,
-        idle_gap_s: float = 3.0,
+        idle_gap_s: float = 0.75,
         busy_hold_s: float = 4.0,
-        burst_s: float = 2.0,
+        burst_s: float = 3.0,
         speak: bool = False,
     ):
         self.s = session
@@ -846,6 +846,11 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 verify = getattr(self.s, "platform", None) == "windows" and self.s.mode == "drive"
+                if self.s.mode == "guide":
+                    msg = "Guide mode is active — switch to Drive to click or open apps."
+                    await self.s.emit("computer.label.updated", label="Guide mode", detail="Switch to Drive")
+                    await self.s.emit("say", text=msg)
+                    return {"ok": False, "done": done, "error": msg}
                 has_open = False
                 for line in batch:
                     raw_line = line.strip()
@@ -882,6 +887,7 @@ class LiveAgent:
                     else:
                         resolved, err = await self._resolve_line(raw_line)
                     if err:
+                        await self.s.emit("computer.label.updated", label="Listening", detail=None)
                         return {"ok": False, "done": done, "error": err}
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
@@ -890,6 +896,7 @@ class LiveAgent:
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
+                        await self.s.emit("computer.label.updated", label="Listening", detail=None)
                         return {"ok": False, "done": done, "error": status}
                     verb = low_line.split()[0]
                     if self.resolver is not None and hasattr(self.resolver, "invalidate_cache"):
@@ -897,9 +904,10 @@ class LiveAgent:
                     if verify and verb in {"open", "scroll", "click", "double", "drag", "press", "type"}:
                         self.refs.clear()
                         changed = verb in {"open", "scroll"}
-                        view = await self._fresh_view(changed=changed, timeout=1.4 if changed else 0.9)
+                        view = await self._fresh_view(changed=changed, timeout=1.1 if changed else 0.65)
                         if view is None:
                             self.direct_handled = True
+                            await self.s.emit("computer.label.updated", label="Listening", detail=None)
                             return {
                                 "ok": False, "done": done, "unconfirmed": True,
                                 "error": "Action sent once. Screen result unconfirmed. Stop and do not retry.",

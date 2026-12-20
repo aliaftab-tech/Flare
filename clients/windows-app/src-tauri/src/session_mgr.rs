@@ -460,10 +460,10 @@ fn run_loop(
     let mut burst_until = Instant::now();
     let mut vad_preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(16);
     let mut task_active = false;
-    // Ultra-snappy 160 ms screen refresh while an acting task runs so `_fresh_view()` wakes
-    // up immediately; 750 ms during idle Live Voice.
-    let active_frame_interval = Duration::from_millis(160);
-    let live_idle_frame_interval = Duration::from_millis(750);
+    // Real-time Skydive-speed screen streaming: 100 ms (10 FPS) while acting or speaking
+    // so the live model sees every UI change & verifies immediately; 350 ms (~3 FPS) idle.
+    let active_frame_interval = Duration::from_millis(100);
+    let live_idle_frame_interval = Duration::from_millis(350);
     let mut post_action_capture_at: Option<Instant> = None;
     // 60 Hz continuous smooth scrolling state: (direction: -1 down / +1 up, speed multiplier,
     // fractional accumulator, last tick instant, baseline user_input_count for instant stop).
@@ -811,7 +811,7 @@ fn run_loop(
             last_frame = Instant::now();
         } else if !client.stopped() {
             let interval = if live_on && Instant::now() < burst_until {
-                Some(Duration::from_millis(150))
+                Some(Duration::from_millis(100))
             } else if task_active {
                 Some(active_frame_interval)
             } else if live_on {
@@ -1175,9 +1175,9 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::CommandExecuted => {
-                        // Let the target window repaint briefly (~35 ms), then push a fresh frame.
-                        burst_until = Instant::now() + Duration::from_millis(900);
-                        post_action_capture_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(35));
+                        // Capture fresh frame in ~25 ms so `_fresh_view()` verifies in real time.
+                        burst_until = Instant::now() + Duration::from_millis(1200);
+                        post_action_capture_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(25));
                     }
                     SessionEvent::ContinuousScroll { active, direction, speed } => {
                         if active {
