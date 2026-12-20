@@ -1,0 +1,57 @@
+name: Flare Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows-checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify Python Brain
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -c "import py_compile, pathlib; [py_compile.compile(str(f), doraise=True) for f in pathlib.Path('src/freefall').rglob('*.py')]; print('Python compile OK')"
+          python -c "
+          import asyncio
+          from freefall.config import Config
+          from freefall.audio.stt import make_stt, WindowsSapiSTT
+          from freefall.safety import egress
+          from freefall import instant
+          from freefall.providers import FallbackProvider
+          from freefall.live.resolve import Resolver
+          cfg = Config()
+          assert isinstance(make_stt('windows:sapi', cfg), WindowsSapiSTT)
+          assert egress.stt_is_local('windows:sapi', cfg)
+          assert instant.match('youtube m 0.8 ki speed m continuous scroll kr').kind == 'scroll_continuous'
+          assert instant.match('scroll band karo').kind == 'scroll_continuous'
+          print('Flare Python checks OK')
+          "
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build Frontend
+        working-directory: clients/windows-app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test Rust Workspace
+        run: |
+          cargo test --manifest-path clients/Cargo.toml --lib -p freefall-protocol -p freefall-client-core -p freefall-windows
+          cargo test --manifest-path clients/Cargo.toml -p freefall-windows-app --bin freefall-desktop

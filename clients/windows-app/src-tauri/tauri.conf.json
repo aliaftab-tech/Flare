@@ -1,0 +1,123 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Flare",
+  "version": "0.4.0",
+  "identifier": "ai.flare.windows",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "popover",
+        "title": "Flare",
+        "url": "index.html#popover",
+        "width": 680,
+        "height": 196,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "center": true,
+        "visible": false,
+        "shadow": false
+      },
+      {
+        "label": "orb",
+        "title": "Flare Voice",
+        "url": "index.html#orb",
+        "width": 300,
+        "height": 96,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "visible": false,
+        "shadow": false
+      },
+      {
+        "label": "confirm",
+        "title": "Flare Confirmation",
+        "url": "index.html#confirm",
+        "width": 460,
+        "height": 290,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": false,
+        "center": true,
+        "visible": false,
+        "shadow": false
+      },
+      {
+        "label": "overlay",
+        "title": "Flare Overlay",
+        "url": "index.html#overlay",
+        "width": 1280,
+        "height": 720,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "visible": false,
+        "shadow": false
+      },
+      {
+        "label": "history",
+        "title": "Flare History",
+        "url": "index.html#history",
+        "width": 780,
+        "height": 520,
+        "minWidth": 680,
+        "minHeight": 420,
+        "resizable": true,
+        "decorations": true,
+        "transparent": false,
+        "center": true,
+        "visible": false
+      },
+      {
+        "label": "settings",
+        "title": "Flare Settings",
+        "url": "index.html#settings",
+        "width": 850,
+        "height": 550,
+        "minWidth": 740,
+        "minHeight": 480,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "center": true,
+        "visible": false,
+        "shadow": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "shortDescription": "Flare — voice and screen AI desktop agent for Windows",
+    "copyright": "Copyright © 2026 Ali Aftab",
+    "category": "Productivity"
+  }
+}

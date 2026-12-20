@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <!-- Soft golden-yellow tip -> vibrant Freefall orange -> rich red-orange base -->
+    <linearGradient id="ff-mascot-body" x1="16" y1="18" x2="96" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD469"/>
+      <stop offset="28%" stop-color="#FF9B35"/>
+      <stop offset="68%" stop-color="#FF6321"/>
+      <stop offset="100%" stop-color="#EC3822"/>
+    </linearGradient>
+    <!-- Subtle warm highlight near upper-left tip -->
+    <radialGradient id="ff-mascot-glow" cx="30" cy="34" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE48F" stop-opacity="0.72"/>
+      <stop offset="60%" stop-color="#FFAE42" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Secondary flame tuft deeper orange fold -->
+    <linearGradient id="ff-mascot-tuft" x1="74" y1="28" x2="96" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6C26"/>
+      <stop offset="100%" stop-color="#E53E1F"/>
+    </linearGradient>
+    <!-- Bottom-right crescent depth shade -->
+    <linearGradient id="ff-mascot-shade" x1="68" y1="68" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E02D22" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#C9221F" stop-opacity="0.88"/>
+    </linearGradient>
+    <clipPath id="ff-mascot-clip">
+      <path d="M 18 20 C 31 25, 50 34, 65 40 C 76 44, 83 37, 79 27 C 89 31, 95 40, 91 50 C 98 52, 106 60, 107 72 C 109 94, 91 112, 68 112 C 45 112, 32 95, 31 76 C 27 61, 22 40, 18 20 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Clean warm-white outer sticker outline (exact reference silhouette, transparent bg) -->
+  <path
+    d="M 18 20 C 31 25, 50 34, 65 40 C 76 44, 83 37, 79 27 C 89 31, 95 40, 91 50 C 98 52, 106 60, 107 72 C 109 94, 91 112, 68 112 C 45 112, 32 95, 31 76 C 27 61, 22 40, 18 20 Z"
+    fill="#FBF4E4"
+    stroke="#FBF4E4"
+    stroke-width="11"
+    stroke-linejoin="round"
+    stroke-linecap="round"
+  />
+
+  <!-- Main flame droplet body -->
+  <path
+    d="M 18 20 C 31 25, 50 34, 65 40 C 76 44, 83 37, 79 27 C 89 31, 95 40, 91 50 C 98 52, 106 60, 107 72 C 109 94, 91 112, 68 112 C 45 112, 32 95, 31 76 C 27 61, 22 40, 18 20 Z"
+    fill="url(#ff-mascot-body)"
+  />
+
+  <!-- Inner clipped flame shading & tip highlight -->
+  <g clip-path="url(#ff-mascot-clip)">
+    <ellipse cx="34" cy="36" rx="44" ry="38" fill="url(#ff-mascot-glow)"/>
+    <!-- Secondary small tuft fold -->
+    <path
+      d="M 73 51 C 80 48, 88 41, 88 29 C 95 34, 97 44, 92 52 C 86 52, 80 51.5, 73 51 Z"
+      fill="url(#ff-mascot-tuft)"
+    />
+    <!-- Bottom-right deep red curved accent -->
+    <path
+      d="M 52 114 C 76 112, 100 94, 105 64 C 115 78, 108 118, 68 118 Z"
+      fill="url(#ff-mascot-shade)"
+    />
+  </g>
+
+  <!-- Minimal dark espresso oval eyes -->
+  <ellipse cx="62.5" cy="73.5" rx="4.2" ry="6.2" fill="#3D1B0B"/>
+  <ellipse cx="83.5" cy="73.5" rx="4.2" ry="6.2" fill="#3D1B0B"/>
+
+  <!-- Tiny friendly smile -->
+  <path
+    d="M 68.5 82.8 Q 73 87.2 77.5 82.8"
+    fill="none"
+    stroke="#3D1B0B"
+    stroke-width="3.2"
+    stroke-linecap="round"
+  />
+</svg>

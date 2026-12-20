@@ -1,0 +1,455 @@
+//! Fast native Windows launcher for `open "App"`, folders, and URLs.
+//!
+//! Order (fastest first, zero shell command injection):
+//! 1. Safe URLs (`https://`, `http://`, `mailto:`) or existing folders/paths.
+//! 2. Already-running window matching executable stem or title -> instant
+//!    `SW_RESTORE` + `SetForegroundWindow` (~10 ms).
+//! 3. Fast well-known Windows desktop & Store app aliases / protocol URIs
+//!    (WhatsApp, Chrome, Edge, Notepad, Calculator, Settings, Spotify, VS Code,
+//!    Explorer, Downloads/Desktop/Documents, etc. — ~40 ms).
+//! 4. Start Menu `.lnk` shortcut scan (pure Rust, ~15 ms).
+//! 5. Microsoft Store / UWP `Get-StartApps` fallback via env var (zero injection)
+//!    launching `explorer.exe shell:AppsFolder\<AppID>`.
+
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
+    ShowWindow,
+};
+
+use super::probe;
+use crate::winlist;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn normalize(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".lnk")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn spawn_explorer(arg: &str) -> Result<(), String> {
+    Command::new("explorer.exe")
+        .arg(arg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("open: cannot launch via explorer: {e}"))
+}
+
+fn spawn_exe(program: impl AsRef<Path>) -> Result<(), String> {
+    Command::new(program.as_ref())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("open: cannot launch {}: {e}", program.as_ref().display()))
+}
+
+fn focus_running_window(query: &str) -> Option<String> {
+    let q_norm = normalize(query);
+    if q_norm.is_empty() {
+        return None;
+    }
+    let q_low = query.trim().to_ascii_lowercase();
+    let mut best: Option<(u8, isize, String)> = None;
+
+    for w in probe::raw_windows() {
+        if !w.visible || w.cloaked || w.tool || winlist::is_shell_window(&w.class) {
+            continue;
+        }
+        let (pid, _) = winlist::owner(&w);
+        if pid == 0 {
+            continue;
+        }
+        let stem = probe::image_path(pid)
+            .and_then(|p| {
+                let file = p.rsplit(['\\', '/']).next()?.to_string();
+                Some(
+                    file.strip_suffix(".exe")
+                        .or_else(|| file.strip_suffix(".EXE"))
+                        .unwrap_or(&file)
+                        .to_string(),
+                )
+            })
+            .unwrap_or_default();
+        // Never match our own Freefall desktop app windows.
+        if stem.eq_ignore_ascii_case("freefall-desktop") {
+            continue;
+        }
+        let title = probe::title(w.hwnd);
+        let stem_norm = normalize(&stem);
+        let title_low = title.to_ascii_lowercase();
+        let title_norm = normalize(&title);
+
+        let score = if stem_norm == q_norm && !stem_norm.is_empty() {
+            3
+        } else if title_norm == q_norm && !title_norm.is_empty() {
+            3
+        } else if !stem_norm.is_empty() && (stem_norm.contains(&q_norm) || q_norm.contains(&stem_norm)) {
+            2
+        } else if !title_low.is_empty() && title_low.contains(&q_low) {
+            1
+        } else {
+            0
+        };
+
+        if score > 0 && best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+            let label = if !stem.is_empty() { stem } else { title };
+            best = Some((score, w.hwnd, label));
+            if score == 3 {
+                break;
+            }
+        }
+    }
+
+    let (_, raw_hwnd, label) = best?;
+    let hwnd = probe::hwnd(raw_hwnd);
+    // SAFETY: valid top-level HWND returned by EnumWindows.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+    Some(label)
+}
+
+fn known_folder(key: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
+    let sub = match key {
+        "downloads" => "Downloads",
+        "desktop" => "Desktop",
+        "documents" | "docs" => "Documents",
+        "pictures" | "photos" => "Pictures",
+        "music" => "Music",
+        "videos" => "Videos",
+        _ => return None,
+    };
+    let p = home.join(sub);
+    p.is_dir().then_some(p)
+}
+
+fn adjust_brightness(delta: i32) -> Result<String, String> {
+    let script = format!(
+        "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         $c = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         if ($m -and $c) {{ $next = [Math]::Max(5, [Math]::Min(100, [int]$m.CurrentBrightness + ({delta}))); $c | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{ Brightness = [byte]$next; Timeout = 1 }} | Out-Null }}"
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| if delta >= 0 { "Brightness Up".to_string() } else { "Brightness Down".to_string() })
+        .map_err(|e| format!("open: brightness adjust failed: {e}"))
+}
+
+fn launch_known_alias(key: &str) -> Option<Result<String, String>> {
+    if key == "brightnessup" {
+        return Some(adjust_brightness(15));
+    }
+    if key == "brightnessdown" {
+        return Some(adjust_brightness(-15));
+    }
+
+    // Well-known Windows UWP protocol URIs & system tools (sub-50ms!).
+    let uri = match key {
+        "whatsapp" => Some(("whatsapp:", "WhatsApp")),
+        "settings" | "windowssettings" | "systemsettings" => Some(("ms-settings:", "Settings")),
+        "wifi" | "wifisettings" | "network" => Some(("ms-settings:network-wifi", "Wi-Fi Settings")),
+        "bluetooth" | "bluetoothsettings" => Some(("ms-settings:bluetooth", "Bluetooth Settings")),
+        "display" | "displaysettings" => Some(("ms-settings:display", "Display Settings")),
+        "sound" | "soundsettings" | "audiosettings" => Some(("ms-settings:sound", "Sound Settings")),
+        "battery" | "power" => Some(("ms-settings:powersleep", "Power & Battery")),
+        "storage" => Some(("ms-settings:storagesense", "Storage")),
+        "notifications" => Some(("ms-settings:notifications", "Notifications")),
+        "spotify" => Some(("spotify:", "Spotify")),
+        "store" | "microsoftstore" => Some(("ms-windows-store:", "Microsoft Store")),
+        "camera" => Some(("microsoft.windows.camera:", "Camera")),
+        "clock" | "alarms" => Some(("ms-clock:", "Clock")),
+        "mail" | "outlook" => Some(("outlookmail:", "Mail")),
+        "gmail" => Some(("https://mail.google.com", "Gmail")),
+        "youtube" | "yt" => Some(("https://www.youtube.com", "YouTube")),
+        "google" => Some(("https://www.google.com", "Google")),
+        "chatgpt" => Some(("https://chatgpt.com", "ChatGPT")),
+        "github" => Some(("https://github.com", "GitHub")),
+        "calendar" => Some(("https://calendar.google.com", "Calendar")),
+        "googledrive" => Some(("https://drive.google.com", "Google Drive")),
+        "snippingtool" | "screenshot" => Some(("ms-screenclip:", "Snipping Tool")),
+        "discord" => Some(("discord:", "Discord")),
+        "telegram" => Some(("tg:", "Telegram")),
+        _ => None,
+    };
+    if let Some((scheme, label)) = uri {
+        return Some(spawn_explorer(scheme).map(|()| label.to_string()));
+    }
+
+    let sys_exe = match key {
+        "notepad" => Some(("notepad.exe", "Notepad")),
+        "calculator" | "calc" => Some(("calc.exe", "Calculator")),
+        "paint" | "mspaint" => Some(("mspaint.exe", "Paint")),
+        "explorer" | "fileexplorer" | "files" => Some(("explorer.exe", "File Explorer")),
+        "terminal" | "windowsterminal" => Some(("wt.exe", "Windows Terminal")),
+        "powershell" => Some(("powershell.exe", "PowerShell")),
+        "cmd" | "commandprompt" => Some(("cmd.exe", "Command Prompt")),
+        "taskmanager" => Some(("taskmgr.exe", "Task Manager")),
+        "wordpad" => Some(("wordpad.exe", "WordPad")),
+        _ => None,
+    };
+    if let Some((exe, label)) = sys_exe {
+        return Some(spawn_exe(exe).map(|()| label.to_string()));
+    }
+
+    // Common installed desktop app paths.
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+
+    let candidates: Vec<(PathBuf, &str)> = match key {
+        "chrome" | "googlechrome" => [
+            pf.as_ref().map(|p| p.join(r"Google\Chrome\Application\chrome.exe")),
+            pf86.as_ref().map(|p| p.join(r"Google\Chrome\Application\chrome.exe")),
+            local.as_ref().map(|p| p.join(r"Google\Chrome\Application\chrome.exe")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|p| (p, "Google Chrome"))
+        .collect(),
+        "edge" | "microsoftedge" | "msedge" => [
+            pf86.as_ref().map(|p| p.join(r"Microsoft\Edge\Application\msedge.exe")),
+            pf.as_ref().map(|p| p.join(r"Microsoft\Edge\Application\msedge.exe")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|p| (p, "Microsoft Edge"))
+        .collect(),
+        "vscode" | "code" | "visualstudiocode" => [
+            local.as_ref().map(|p| p.join(r"Programs\Microsoft VS Code\Code.exe")),
+            pf.as_ref().map(|p| p.join(r"Microsoft VS Code\Code.exe")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|p| (p, "Visual Studio Code"))
+        .collect(),
+        "brave" | "bravebrowser" => [
+            pf.as_ref().map(|p| p.join(r"BraveSoftware\Brave-Browser\Application\brave.exe")),
+            local.as_ref().map(|p| p.join(r"BraveSoftware\Brave-Browser\Application\brave.exe")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|p| (p, "Brave"))
+        .collect(),
+        "firefox" | "mozillafirefox" => [
+            pf.as_ref().map(|p| p.join(r"Mozilla Firefox\firefox.exe")),
+            pf86.as_ref().map(|p| p.join(r"Mozilla Firefox\firefox.exe")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|p| (p, "Firefox"))
+        .collect(),
+        _ => Vec::new(),
+    };
+
+    for (path, label) in candidates {
+        if path.is_file() {
+            return Some(spawn_exe(path).map(|()| label.to_string()));
+        }
+    }
+    None
+}
+
+fn find_start_menu_shortcut(query_norm: &str) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+
+    let mut partial: Option<PathBuf> = None;
+    let mut stack: Vec<(PathBuf, u8)> = roots.into_iter().map(|r| (r, 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 3 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push((path, depth + 1));
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let sn = normalize(stem);
+                if sn == query_norm {
+                    return Some(path);
+                }
+                if partial.is_none() && !sn.is_empty() && sn.contains(query_norm) {
+                    partial = Some(path);
+                }
+            }
+        }
+    }
+    partial
+}
+
+fn launch_via_start_apps(name: &str) -> Result<String, String> {
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$q = $env:FREEFALL_OPEN_NAME; $app = Get-StartApps | Where-Object { $_.Name -like \"*$q*\" } | Sort-Object { $_.Name.Length } | Select-Object -First 1; if ($app) { Write-Output $app.AppID }",
+        ])
+        .env("FREEFALL_OPEN_NAME", name)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("open: StartApps lookup failed: {e}"))?;
+
+    let app_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if app_id.is_empty() {
+        return Err(format!("open: could not find app \"{name}\""));
+    }
+    spawn_explorer(&format!("shell:AppsFolder\\{app_id}"))?;
+    Ok(name.to_string())
+}
+
+/// 5-second duplicate-open cooldown so repeated LLM/Live tool calls (`open "YouTube"`)
+/// never spawn 8 duplicate browser tabs in a row!
+static LAST_OPEN: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+fn dedup_key(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.contains("youtube.com") || low == "youtube" || low == "yt" {
+        return "site:youtube".into();
+    }
+    if low.contains("mail.google.com") || low == "gmail" {
+        return "site:gmail".into();
+    }
+    if low.contains("chatgpt.com") || low == "chatgpt" {
+        return "site:chatgpt".into();
+    }
+    if low.contains("github.com") || low == "github" {
+        return "site:github".into();
+    }
+    if low.contains("whatsapp") {
+        return "app:whatsapp".into();
+    }
+    normalize(&low)
+}
+
+fn check_recent_open(key: &str) -> bool {
+    if let Ok(mut guard) = LAST_OPEN.lock() {
+        if let Some((prev, at)) = guard.as_ref()
+            && prev == key
+            && at.elapsed() < std::time::Duration::from_secs(5)
+        {
+            return true;
+        }
+        *guard = Some((key.to_string(), std::time::Instant::now()));
+    }
+    false
+}
+
+/// Open or bring to front an app, folder, or safe URL on Windows.
+pub fn open_target(raw_name: &str) -> Result<String, String> {
+    let name = raw_name.trim().trim_matches('"').trim();
+    if name.is_empty() || name.chars().any(|c| c.is_control()) {
+        return Err("bad_command: invalid open target".into());
+    }
+
+    let dkey = dedup_key(name);
+
+    // If a known site/app is already the visible title of an open window, bring it
+    // straight to the front instead of spawning duplicate browser tabs!
+    let focus_hint = match dkey.as_str() {
+        "site:youtube" => Some("YouTube"),
+        "site:gmail" => Some("Gmail"),
+        "site:chatgpt" => Some("ChatGPT"),
+        "site:github" => Some("GitHub"),
+        "app:whatsapp" => Some("WhatsApp"),
+        _ => None,
+    };
+    if let Some(hint) = focus_hint
+        && let Some(focused) = focus_running_window(hint)
+    {
+        let _ = check_recent_open(&dkey);
+        return Ok(focused);
+    }
+
+    if check_recent_open(&dkey) {
+        return Ok(name.to_string());
+    }
+
+    // 1. Safe URLs (`https://`, `http://`, `mailto:`).
+    let low = name.to_ascii_lowercase();
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") {
+        spawn_explorer(name)?;
+        return Ok(name.to_string());
+    }
+
+    // 2. Existing local folder path (or `~/...`).
+    if let Some(rest) = name.strip_prefix("~/").or_else(|| name.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("USERPROFILE")
+    {
+        let p = PathBuf::from(home).join(rest);
+        if p.exists() {
+            spawn_explorer(&p.to_string_lossy())?;
+            return Ok(name.to_string());
+        }
+    } else if Path::new(name).exists() {
+        spawn_explorer(name)?;
+        return Ok(name.to_string());
+    }
+
+    let key = normalize(name);
+    if let Some(folder) = known_folder(&key) {
+        spawn_explorer(&folder.to_string_lossy())?;
+        return Ok(name.to_string());
+    }
+
+    // 3. Instant bring-to-front if the app already has a window open (~10 ms!).
+    if let Some(focused) = focus_running_window(name) {
+        return Ok(focused);
+    }
+
+    // 4. Fast well-known Windows desktop & Store app aliases (~40 ms!).
+    if let Some(res) = launch_known_alias(&key) {
+        return res;
+    }
+
+    // 5. Fast Start Menu `.lnk` shortcut match (~15 ms pure Rust!).
+    if let Some(lnk) = find_start_menu_shortcut(&key) {
+        spawn_explorer(&lnk.to_string_lossy())?;
+        return Ok(name.to_string());
+    }
+
+    // 6. Universal UWP / Microsoft Store app lookup (`Get-StartApps`).
+    launch_via_start_apps(name)
+}
