@@ -230,8 +230,7 @@ fn notify_ai_pointer(x: i32, y: i32, clicking: bool) {
 }
 
 /// Smoothly glide the real Windows mouse pointer + Flare flame mascot along a
-/// cubic ease-out trajectory (~155 ms across 14 micro-steps) so every AI click,
-/// drag, and scroll visibly flies to its target like Skydive!
+/// distance-dependent path with a smooth start and landing.
 /// Stops immediately if the user moves their mouse or taps a key mid-flight.
 fn glide_pointer_to(tx: f64, ty: f64, screen: keys::VirtualScreen, will_click: bool) -> Result<(), String> {
     let mut cur = POINT::default();
@@ -239,15 +238,14 @@ fn glide_pointer_to(tx: f64, ty: f64, screen: keys::VirtualScreen, will_click: b
     if unsafe { GetCursorPos(&mut cur) }.is_err() {
         return Ok(());
     }
+    notify_ai_pointer(cur.x, cur.y, false);
     let sx = cur.x as f64;
     let sy = cur.y as f64;
     let dist = (tx - sx).hypot(ty - sy);
     let steps: usize = if dist < 12.0 {
         1
-    } else if dist < 180.0 {
-        9
     } else {
-        15
+        (10.0 + dist.sqrt() * 0.42).round().min(30.0) as usize
     };
     let base_user = monitor::user_input_count();
     let flags = keys::MOUSEEVENTF_MOVE | keys::MOUSEEVENTF_ABSOLUTE | keys::MOUSEEVENTF_VIRTUALDESK;
@@ -257,8 +255,8 @@ fn glide_pointer_to(tx: f64, ty: f64, screen: keys::VirtualScreen, will_click: b
             return Err("interrupted: user took over the mouse".into());
         }
         let t = (i as f64) / (steps as f64);
-        // Cubic ease-out: crisp start, silky deceleration onto exact target pixel
-        let eased = 1.0 - (1.0 - t).powi(3);
+        // Ease in and out so the first visible frame doesn't jump ahead.
+        let eased = t * t * (3.0 - 2.0 * t);
         let px = sx + (tx - sx) * eased;
         let py = sy + (ty - sy) * eased;
         if let (Ok(ax), Ok(ay)) = (
@@ -280,6 +278,9 @@ fn glide_pointer_to(tx: f64, ty: f64, screen: keys::VirtualScreen, will_click: b
     if will_click {
         // Brief 28 ms landing pause + click animation trigger right on target
         std::thread::sleep(Duration::from_millis(28));
+        if monitor::user_input_count() != base_user {
+            return Err("interrupted: user took over the mouse".into());
+        }
         notify_ai_pointer(tx.round() as i32, ty.round() as i32, true);
     }
     Ok(())

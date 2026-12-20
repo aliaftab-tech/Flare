@@ -603,27 +603,6 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
-        if matches!(&event, BrainEvent::Other(kind) if kind == "computer.scroll.continuous")
-            && let Ok(env) = serde_json::from_str::<Envelope>(&text)
-        {
-            let active = env.data.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
-            let dir = match env.data.get("direction").and_then(|v| v.as_str()) {
-                Some("up") => 1,
-                _ => -1,
-            };
-            let speed = env
-                .data
-                .get("speed")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0)
-                .clamp(0.1, 4.0);
-            self.events.push_back(SessionEvent::ContinuousScroll {
-                active,
-                direction: dir,
-                speed,
-            });
-            return Ok(Some(event));
-        }
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -719,6 +698,20 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::LiveActivity(a) => {
                 self.events.push_back(SessionEvent::LiveActivity(a.clone()));
+            }
+            BrainEvent::ContinuousScroll(scroll) => {
+                // Global wheel input cannot be scoped to a private app. Stops always pass.
+                let active = scroll.active
+                    && !self.stopped
+                    && self.cfg.mode == Mode::Drive
+                    && self.cfg.drive_consent
+                    && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
+                    && (0.1..=4.0).contains(&scroll.speed);
+                self.events.push_back(SessionEvent::ContinuousScroll {
+                    active,
+                    direction: if scroll.direction == ScrollDirection::Up { 1 } else { -1 },
+                    speed: scroll.speed,
+                });
             }
             BrainEvent::Other(_) => {}
         }

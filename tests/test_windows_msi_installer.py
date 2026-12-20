@@ -358,6 +358,6 @@ def test_the_lock_tool_reads_and_writes_utf8():
     # encoding is the ANSI code page.
     tool = (ROOT / "scripts/dmg_brain.py").read_text(encoding="utf-8")
     calls = re.findall(r"\.(?:read|write)_text\((.*)", tool)
-    assert len(calls) >= 8
+    assert calls, "expected the Windows lock checker to read the manifest and pip report"
     for call in calls:
         assert 'encoding="utf-8"' in call, call

@@ -306,7 +306,7 @@ class NoNetwork:
         monkeypatch.setattr(socket.socket, "connect", connect)
         monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
         monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-        monkeypatch.setattr("freefall.server.session.get_provider", no_model)
+        monkeypatch.setattr("freefall.server.session.get_provider_with_fallbacks", no_model)
 
 
 @asynccontextmanager
@@ -555,7 +555,7 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
         built.append(args[0])
         return Planner()
 
-    monkeypatch.setattr("freefall.server.session.get_provider", provider)
+    monkeypatch.setattr("freefall.server.session.get_provider_with_fallbacks", provider)
     monkeypatch.setenv(
         "OPENAI_API_KEY", "test-key"
     )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
@@ -585,7 +585,7 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
         # stop stays an app, and a host keeps its https link.
         ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
         ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
-        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
+        ("open YouTube", 'open "https://www.youtube.com"', "off_target_app", "only acts in its target app"),
     ],
 )
 def test_open_refusals_stay_instant_and_never_call_planner(
@@ -609,3 +609,16 @@ def test_open_refusals_stay_instant_and_never_call_planner(
 
     asyncio.run(run())
     assert net.calls == []
+
+
+@pytest.mark.parametrize("text", ["continuous scroll mat karo", "do not continuous scroll",
+                                  "please explain continuous scroll", "what is continuous scroll?",
+                                  "continuous scroll?", 'search "continuous scroll"'])
+def test_only_direct_scroll_commands_start_motion(text):
+    assert instant.match(text) is None
+
+
+def test_continuous_scroll_speed_and_stop():
+    assert instant.match("page 2 pe 0.8 ki speed m continuous scroll kr").scale == 0.8
+    assert instant.match("youtube m 0.4 ki speed m continuous scroll kr").scale == 0.4
+    assert instant.match("scroll band karo").text == "stop"

@@ -630,8 +630,12 @@ class LiveAgent:
         self.refs[key] = found
         return key
 
-    async def tool_scroll_continuous(self, active: bool = True, direction: str = "down", speed: float = 0.8) -> dict:
-        spd = max(0.1, min(4.0, float(speed or 0.8)))
+    async def tool_scroll_continuous(self, active: bool, direction: str = "down", speed: float = 0.8) -> dict:
+        if not isinstance(active, bool):
+            return {"ok": False, "error": "active must be a boolean"}
+        if active and not self.s.can_scroll_continuously():
+            return {"ok": False, "error": "Continuous scrolling requires full-screen Drive mode with consent."}
+        spd = max(0.1, min(4.0, float(speed))) if active else 0.0
         d = "up" if str(direction).lower() == "up" else "down"
         await self.s.emit("computer.scroll.continuous", active=bool(active), direction=d, speed=spd)
         return {"ok": True, "active": bool(active), "direction": d, "speed": spd}
@@ -733,21 +737,21 @@ class LiveAgent:
                             if dom in tgt.lower():
                                 tgt = friendly
                                 break
-                        await self.s.emit("label.updated", label="Working", detail=f"Opening {tgt[:22]}...")
+                        await self.s.emit("computer.label.updated", label="Working", detail=f"Opening {tgt[:22]}...")
                         has_open = True
                     elif low_line.startswith("scroll"):
                         d_txt = "up" if " up" in low_line else "down"
-                        await self.s.emit("label.updated", label="Working", detail=f"Scrolling {d_txt}...")
+                        await self.s.emit("computer.label.updated", label="Working", detail=f"Scrolling {d_txt}...")
                     elif low_line.startswith("type "):
-                        await self.s.emit("label.updated", label="Working", detail="Typing...")
+                        await self.s.emit("computer.label.updated", label="Working", detail="Typing...")
                     elif low_line.startswith("press "):
                         k_txt = raw_line[6:].strip()
-                        await self.s.emit("label.updated", label="Working", detail=f"Pressing {k_txt[:16]}...")
+                        await self.s.emit("computer.label.updated", label="Working", detail=f"Pressing {k_txt[:16]}...")
                     elif "@" in raw_line:
                         m_ref = REF.search(raw_line)
                         desc_txt = (m_ref.group(1) or m_ref.group(2) or "") if m_ref else ""
                         if desc_txt:
-                            await self.s.emit("label.updated", label="Working", detail=f"Clicking {desc_txt[:20]}...")
+                            await self.s.emit("computer.label.updated", label="Working", detail=f"Clicking {desc_txt[:20]}...")
 
                     resolved, err = await self._resolve_line(raw_line)
                     if err:

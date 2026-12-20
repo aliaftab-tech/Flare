@@ -185,7 +185,7 @@ def test_openai_session_update_has_tools_and_vad():
     from freefall.live import TOOLS
 
     s = b.session_update("sys", TOOLS)["session"]
-    assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task", "draw"}
+    assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task", "draw", "scroll_continuous"}
     assert s["audio"]["input"]["turn_detection"]["interrupt_response"] is True
     assert b.prefers_crops and b.max_fps <= 1
 
@@ -411,7 +411,7 @@ def test_provider_disconnect_releases_live_session_for_restart():
 def test_live_close_finishes_cancelled_delegate(monkeypatch, text, disconnect):
     from freefall.providers.fake import FakeProvider
 
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script="wait 100\n"))
+    monkeypatch.setattr("freefall.server.session.get_provider_with_fallbacks", lambda *_: FakeProvider(script="wait 100\n"))
 
     async def run():
         s, _ = local_session()

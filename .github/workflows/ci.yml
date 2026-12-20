@@ -55,3 +55,17 @@ jobs:
         run: |
           cargo test --manifest-path clients/Cargo.toml --lib -p freefall-protocol -p freefall-client-core -p freefall-windows
           cargo test --manifest-path clients/Cargo.toml -p freefall-windows-app --bin freefall-desktop
+  msi:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and smoke test the Windows MSI
+        shell: pwsh
+        run: |
+          ./clients/windows/packaging/build-msi.ps1 -HostPython python
+          $msi = Get-ChildItem clients/windows/packaging/out/Freefall-*-x64.msi
+          ./clients/windows/packaging/check-msi.ps1 -Msi $msi.FullName

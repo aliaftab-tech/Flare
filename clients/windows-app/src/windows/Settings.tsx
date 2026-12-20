@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
@@ -205,7 +205,9 @@ export function Settings() {
     setTimeout(() => setNotice(null), 2600);
   };
 
+  const settingsRevision = useRef(0);
   const save = async (next: AppSettings, msg?: string) => {
+    settingsRevision.current++;
     setSettings(next);
     applyTheme(next.theme);
     setErr(null);
@@ -217,9 +219,23 @@ export function Settings() {
     }
   };
 
+  const selectProvider = async (provider: string) => {
+    if (!settings) return;
+    const model = liveModels[provider]?.[0]?.id ?? "";
+    setCustomModel(model);
+    const revision = settingsRevision.current + 1;
+    await save({ ...settings, provider, model });
+    if (model || revision !== settingsRevision.current) return;
+    const [first] = await refreshModels(provider);
+    if (!first || revision !== settingsRevision.current) return;
+    setCustomModel(first.id);
+    await save({ ...settings, provider, model: first.id });
+  };
+
   const handleSaveKey = async () => {
     if (!keyModal || !keyInput.trim() || savingKey) return;
     const targetId = keyModal;
+    const revision = settingsRevision.current;
     setErr(null);
     setSavingKey(true);
     try {
@@ -229,7 +245,7 @@ export function Settings() {
       setKeyModal(null);
       // Automatically discover live models from this provider (NVIDIA NIM, Groq, OpenRouter, Gemini, OpenAI...)
       const fetched = await refreshModels(targetId);
-      if (settings) {
+      if (settings && settingsRevision.current === revision) {
         const autoModel = fetched[0]?.id ?? "";
         const shouldActivate = settings.provider === targetId || !keys.some((k) => k.id === settings.provider && (k.stored || k.from_env));
         if (shouldActivate) {
@@ -476,17 +492,7 @@ export function Settings() {
                       key={k.id}
                       onClick={() => {
                         if (hasCred && !isActive) {
-                          const firstModel = liveModels[k.id]?.[0]?.id ?? "";
-                          setCustomModel(firstModel);
-                          save({ ...settings, provider: k.id, model: firstModel });
-                          if (!liveModels[k.id]?.length) {
-                            refreshModels(k.id).then((ms) => {
-                              if (ms.length > 0) {
-                                setCustomModel(ms[0].id);
-                                save({ ...settings, provider: k.id, model: ms[0].id });
-                              }
-                            });
-                          }
+                          void selectProvider(k.id);
                         }
                       }}
                       className={`rounded-[14px] p-4 min-h-[126px] flex flex-col justify-between relative ${
@@ -542,11 +548,7 @@ export function Settings() {
                                   type="button"
                                   onClick={() => {
                                     setMenuOpen(null);
-                                    const firstModel = liveModels[k.id]?.[0]?.id ?? "";
-                                    save({ ...settings, provider: k.id, model: firstModel });
-                                    if (!liveModels[k.id]?.length) {
-                                      refreshModels(k.id).catch(() => {});
-                                    }
+                                    void selectProvider(k.id);
                                   }}
                                   className="w-full px-2.5 py-1.5 rounded-lg text-left ff-hover cursor-pointer"
                                 >

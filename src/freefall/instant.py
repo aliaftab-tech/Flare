@@ -77,7 +77,7 @@ _KNOWN_SITES: dict[str, str] = {
 }
 # Natural English / Roman Urdu instant-open patterns (e.g. "whatsapp open kr", "chrome kholo")
 _TRAILING_OPEN = re.compile(
-    r"^(.+?)\s+(?:open(?:\s+(?:kr|kar|karo|kro|krdo|kardo|kar\s+do|kr\s+do))?|kholo|khol\s+do|khol|chala\s+do|chalao)$",
+    r"^(.+?\S|\S)\s+(?:open(?:\s+(?:kr|kar|karo|kro|krdo|kardo|kar\s+do|kr\s+do))?|kholo|khol\s+do|khol|chala\s+do|chalao)$",
     re.I,
 )
 _LEADING_URDU_OPEN = re.compile(
@@ -95,13 +95,18 @@ _CONT_SCROLL_STOP = re.compile(
     r"^(?:stop\s+scroll(?:ing)?|scroll(?:ing)?\s+(?:stop|band(?:\s+(?:karo|kro|kr|krdo|kardo))?|roko|ruk\s+jao)|ruk\s+jao)$",
     re.I,
 )
+_SCROLL_WORDS = frozenset(
+    "start scroll scrolling continuous continuously continious lagatar keep auto auto-scroll "
+    "up down upar ooper neeche niche slow fast smooth tez ahista halka speed ki m me mein at "
+    "karo kro kr krdo kardo x ×".split()
+)
 _CONT_SCROLL = re.compile(
-    r"\b(?:continuous(?:ly)?|continious|keep\s+scrolling|auto[\s-]*scroll|lagatar)\b.*\bscroll\b"
+    r"\b(?:continuous(?:ly)?|continious|lagatar)\b.*\bscroll(?:ing)?\b|\b(?:keep scrolling|auto[ -]scroll)\b"
     r"|\bscroll(?:ing)?\b.*\b(?:continuous(?:ly)?|continious|lagatar|speed)\b"
     r"|\b(?:slow|fast|smooth)\s+continuous\s+scroll\b",
     re.I,
 )
-_SPEED_NUM = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:x|×|\s*(?:ki\s+)?speed)?\b", re.I)
+_SPEED_NUM = re.compile(r"\b(\d+(?:\.\d+)?)(?:\s*(?:x|×|(?:ki\s+)?speed))?(?!\w)", re.I)
 
 _GLOBAL_INSTANT_KEYS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(?:reopen(?:\s+(?:closed|last))?\s+tab|(?:pichla|closed)\s+tab\s+(?:wapas\s+)?(?:kholo|lao|open\s+kr))$", re.I), "reopen_tab"),
@@ -318,7 +323,7 @@ def match(
     s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None
-    low = s.lower()
+    low = " ".join(s.lower().split())
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
     # ("press\tcmd+t"), which must not send the command to the model (#422).
@@ -385,8 +390,16 @@ def match(
     if _CONT_SCROLL_STOP.match(low):
         return Intent("scroll_continuous", text="stop", scale=0.0)
     if _CONT_SCROLL.search(low):
+        # Only direct instructions. Questions, quoted text and negations
+        # must never start an unattended wheel loop.
+        command = re.sub(r"^(?:page \d+|[\w.-]+) (?:m|me|mein|pe|par) ", "", low)
+        if "?" in text or any(
+            word not in _SCROLL_WORDS and not re.fullmatch(r"\d+(?:\.\d+)?[x×]?", word)
+            for word in command.split()
+        ):
+            return None
         direction = "up" if re.search(r"\b(up|upar|ooper)\b", low) else "down"
-        m_spd = _SPEED_NUM.search(low)
+        m_spd = _SPEED_NUM.search(command)
         if m_spd:
             speed = max(0.1, min(4.0, float(m_spd.group(1))))
         elif re.search(r"\b(slow|ahista|halka)\b", low):

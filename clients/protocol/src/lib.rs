@@ -47,6 +47,7 @@ pub mod ev {
     pub const SAFETY_STARTED: &str = "computer.safety.started";
     pub const SAFETY_FINISHED: &str = "computer.safety.finished";
     pub const CONFIRM_REQUEST: &str = "confirm.request";
+    pub const CONTINUOUS_SCROLL: &str = "computer.scroll.continuous";
     pub const INK_DRAW: &str = "ink.draw";
     pub const SAY: &str = "say";
     pub const TASK_UPDATED: &str = "task.updated";
@@ -79,13 +80,14 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 15] = [
+pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
     ev::SAFETY_STARTED,
     ev::SAFETY_FINISHED,
     ev::CONFIRM_REQUEST,
+    ev::CONTINUOUS_SCROLL,
     ev::INK_DRAW,
     ev::SAY,
     ev::TASK_UPDATED,
@@ -438,6 +440,20 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct ContinuousScroll {
+    pub active: bool,
+    pub direction: ScrollDirection,
+    pub speed: f64,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -450,6 +466,7 @@ pub enum BrainEvent {
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
     InkDraw(InkDraw),
+    ContinuousScroll(ContinuousScroll),
     LiveState(LiveState),
     LiveTranscript(LiveTranscript),
     LiveActivity(LiveActivity),
@@ -485,7 +502,7 @@ impl BrainEvent {
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
-            "computer.scroll.continuous" => BrainEvent::Other("computer.scroll.continuous".to_string()),
+            ev::CONTINUOUS_SCROLL => BrainEvent::ContinuousScroll(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

@@ -219,7 +219,7 @@ class ProviderGrounder:
         units = (
             f"on a 0-{GRID} grid where X is horizontal (0=left edge, {GRID}=right edge) and Y is vertical (0=top edge, {GRID}=bottom edge)"
             if grid
-            else f"in screenshot pixels (X=0..{frame.width} left-to-right, Y=0..{frame.height} top-to-bottom)"
+            else f"in {frame.width}x{frame.height} screenshot pixels (X=0..{frame.width - 1} left-to-right, Y=0..{frame.height - 1} top-to-bottom)"
         )
         prompt = (
             f"Find and click the exact visual center of: {target}.\n"
@@ -392,16 +392,12 @@ class Resolver:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
-            if not cands and self.elements is None:
-                # Full-screen mode without a bound target app never returns AX elements:
-                # jump straight to the visual grounder instead of burning 1.5 s retrying.
-                break
             m = match_ax(target, cands)
             if m:
                 c, s = m
                 self.stats["ax"] += 1
                 return self._found(c, "ax", t0, s)
-            if self.elements is None:
+            if self.elements is None and (self.grounder is not None or self.ring is None):
                 # Full-screen foreground UIA lookup already ran once; do not burn
                 # 1.5s retrying 6x when the target is visual (e.g. thumbnail/web UI).
                 break

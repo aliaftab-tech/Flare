@@ -135,9 +135,9 @@ def test_the_windows_lock_matches_the_pins_with_pywin32_and_without_mac_packages
     lock = dmg.parse_lock(dmg.WINDOWS_LOCK.read_text())
     assert set(lock) == set(pins) and lock["pywin32"][0] == "312" and "setuptools" in lock
     assert not any(n.startswith("pyobjc") for n in lock) and "onnxruntime" not in lock
-    # The macOS lock is unchanged: pywin32 only applies on win32.
-    assert "pywin32" not in dmg.parse_lock(dmg.LOCK.read_text())
-    dmg.check_target_lock("macos")
+    # Flare distributes only a Windows lock. Reject other build targets.
+    with pytest.raises(SystemExit, match="Windows lock"):
+        dmg.check_target_lock("macos")
 
 
 def test_markers_are_evaluated_strictly(dmg):
@@ -147,3 +147,30 @@ def test_markers_are_evaluated_strictly(dmg):
     assert dmg._for_platform(both, "win32", "3.13") and not dmg._for_platform(both, "win32", "3.14")
     with pytest.raises(SystemExit, match="unsupported marker"):
         dmg._for_platform("x==1; platform_machine == 'arm64'", "darwin", "3.13")
+
+
+def test_report_requires_every_locked_wheel_with_its_actual_hash(dmg, tmp_path):
+    import json
+
+    lock = dmg.parse_lock(dmg.WINDOWS_LOCK.read_text(encoding="utf-8"))
+    wheels = [
+        {
+            "metadata": {"name": name, "version": version},
+            "download_info": {"archive_info": {"hashes": {"sha256": next(iter(hashes))}}},
+        }
+        for name, (version, hashes) in lock.items()
+    ]
+    report = tmp_path / "report.json"
+
+    def check(entries):
+        report.write_text(json.dumps({"install": entries}), encoding="utf-8")
+        dmg.check_report(report)
+
+    check(wheels)
+    with pytest.raises(SystemExit, match="missing"):
+        check(wheels[:-1])
+    with pytest.raises(SystemExit, match="unexpected"):
+        check(wheels + wheels[:1])
+    wheels[0]["download_info"]["archive_info"]["hashes"]["sha256"] = "0" * 64
+    with pytest.raises(SystemExit, match="unexpected"):
+        check(wheels)

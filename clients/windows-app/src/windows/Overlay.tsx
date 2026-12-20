@@ -13,7 +13,7 @@ interface Ripple {
   y: number;
 }
 
-const CURSOR_SIZE = 34;
+const CURSOR_SIZE = 38;
 // Exact upper-left pointing tip anchored right on the cursor hotspot!
 const TIP_OFFSET_X = CURSOR_SIZE * MASCOT_HOTSPOT_X;
 const TIP_OFFSET_Y = CURSOR_SIZE * MASCOT_HOTSPOT_Y;
@@ -29,6 +29,7 @@ export function Overlay() {
   const [items, setItems] = useState<DrawItem[]>([]);
   const [ripples, setRipples] = useState<Ripple[]>([]);
   const [cursorVisible, setCursorVisible] = useState(false);
+  const [resting, setResting] = useState(false);
   const [clicking, setClicking] = useState(false);
   const [buddyState, setBuddyState] = useState<BuddyState>("idle");
 
@@ -44,7 +45,7 @@ export function Overlay() {
     let nextId = 1;
     let rippleId = 1;
     const timers: number[] = [];
-    const dpr = window.devicePixelRatio || 1;
+    let idleTimer: number | undefined;
 
     const unSnap = api.onSnapshot((snap) => {
       setBuddyState((snap.buddy_state as BuddyState) || "idle");
@@ -64,20 +65,27 @@ export function Overlay() {
 
     const unClear = api.onInkClear(() => {
       setItems([]);
-      setCursorVisible(false);
     });
 
     const unCursor = api.onCursor((cur) => {
+      window.clearTimeout(idleTimer);
       if (!cur.active) {
+        lastClickRef.current = false;
+        historyRef.current = [];
+        setClicking(false);
         setCursorVisible(false);
         posRef.current = { x: -100, y: -100 };
         return;
       }
+      // Keep the last pointer visible between steps, even when guide ink clears.
+      setResting(false);
+      idleTimer = window.setTimeout(() => setResting(true), 2500);
+      const dpr = window.devicePixelRatio || 1;
       const lx = cur.x / dpr;
       const ly = cur.y / dpr;
-      // On the very first glide, launch smoothly from top-center Drop Buddy!
+      // The native glide begins at the current mouse position.
       if (posRef.current.x < -50) {
-        posRef.current = { x: window.innerWidth / 2, y: 38 };
+        posRef.current = { x: lx, y: ly };
       }
       targetRef.current = { x: lx, y: ly };
       setCursorVisible(true);
@@ -103,7 +111,7 @@ export function Overlay() {
     const tick = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
-      const alpha = 1 - Math.exp(-32 * dt);
+      const alpha = 1 - Math.exp(-24 * dt);
       const dx = targetRef.current.x - posRef.current.x;
       const dy = targetRef.current.y - posRef.current.y;
       posRef.current.x += dx * alpha;
@@ -111,7 +119,7 @@ export function Overlay() {
 
       // Keep the pointing tip anchored at (pos.x, pos.y) with zero drift!
       if (buddyRef.current) {
-        buddyRef.current.style.transform = `translate3d(${posRef.current.x - TIP_OFFSET_X + 6}px, ${posRef.current.y - TIP_OFFSET_Y + 6}px, 0)`;
+        buddyRef.current.style.transform = `translate3d(${posRef.current.x - TIP_OFFSET_X}px, ${posRef.current.y - TIP_OFFSET_Y}px, 0)`;
       }
 
       // Soft fading comet trail following behind the body center
@@ -135,6 +143,7 @@ export function Overlay() {
       unDraw.then((fn) => fn());
       unClear.then((fn) => fn());
       unCursor.then((fn) => fn());
+      window.clearTimeout(idleTimer);
       timers.forEach((t) => window.clearTimeout(t));
     };
   }, []);
@@ -250,7 +259,7 @@ export function Overlay() {
       ))}
 
       {/* Subtle warm fading trail */}
-      {cursorVisible &&
+      {cursorVisible && !resting &&
         [0, 1, 2, 3, 4].map((i) => (
           <div
             key={i}
@@ -269,9 +278,9 @@ export function Overlay() {
       {/* Cute flame-droplet AI cursor mascot — tip anchored to exact hotspot */}
       <div
         ref={buddyRef}
-        className="absolute top-0 left-0 pointer-events-none will-change-transform transition-opacity duration-150"
+        className="absolute top-0 left-0 pointer-events-none will-change-transform transition-opacity duration-300"
         style={{
-          opacity: cursorVisible ? 1 : 0,
+          opacity: cursorVisible ? (resting ? 0.78 : 1) : 0,
           filter: "drop-shadow(0 2px 6px rgba(0, 0, 0, 0.28))",
         }}
       >

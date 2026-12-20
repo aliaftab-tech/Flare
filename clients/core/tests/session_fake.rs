@@ -1042,3 +1042,29 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn global_scrolling_is_inactive_without_full_screen_drive_consent() {
+    use freefall_client_core::session::SessionEvent;
+    for mode in [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Drive] {
+        let (mut client, mut brain, _) = session(mode, mode == Mode::Background);
+        brain.say("computer.scroll.continuous", json!({"active": true, "direction": "down", "speed": 1.0}));
+        client.pump(T).unwrap();
+        assert!(client.drain_events().iter().any(|event|
+            matches!(event, SessionEvent::ContinuousScroll { active: false, .. })
+        ));
+    }
+}
+
+#[test]
+fn drive_scroll_starts_and_stops() {
+    use freefall_client_core::session::SessionEvent;
+    let (mut client, mut brain, _) = drive_session();
+    for active in [true, false] {
+        brain.say("computer.scroll.continuous", json!({"active": active, "direction": "up", "speed": 0.5}));
+        client.pump(T).unwrap();
+        assert!(client.drain_events().iter().any(|event|
+            matches!(event, SessionEvent::ContinuousScroll { active: on, direction: 1, speed: 0.5 } if *on == active)
+        ));
+    }
+}
