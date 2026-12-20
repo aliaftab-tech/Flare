@@ -96,6 +96,12 @@ fn notify_ai_pointer(x: i32, y: i32, clicking: bool) {
     }
 }
 
+/// Visually glide Flare's Ghost Cursor to `(tx, ty)` (e.g. a Taskbar app icon
+/// when opening/switching apps) without moving the user's physical mouse.
+pub(crate) fn glide_ghost_visual(tx: f64, ty: f64, will_click: bool) {
+    let _ = glide_ghost_to(tx, ty, will_click);
+}
+
 /// Smoothly glide Flare's independent Ghost Cursor overlay from its last position
 /// to `(tx, ty)` at ~110 Hz without moving the user's physical Windows mouse.
 /// Stops immediately if the user moves their physical mouse or presses a key.

@@ -196,14 +196,31 @@ def describe(c: dict) -> str:
     return f"{c.get('role', '')} '{name}'".strip()
 
 
+SYNONYMS: dict[str, set[str]] = {
+    "voice": {"mic", "microphone", "record", "audio"},
+    "mic": {"voice", "microphone", "record", "audio"},
+    "microphone": {"voice", "mic", "record", "audio"},
+    "record": {"voice", "mic", "microphone"},
+    "send": {"submit"},
+    "attach": {"paperclip", "clip", "file"},
+    "close": {"dismiss"},
+}
+
+
 def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
     cw = set(words(candidate_text(c)))
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
-        hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
-        )
+        def _matches(w: str) -> bool:
+            alts = SYNONYMS.get(w)
+            pool = ({w} | alts) if alts else {w}
+            return any(
+                p in cw or any(x.startswith(p) or p.startswith(x) for x in cw if len(x) > 2)
+                for p in pool
+            )
+
+        hit = sum(1 for w in target_words if _matches(w))
         s = hit / len(target_words)
     role = c.get("role", "")
     if roles:
@@ -591,6 +608,35 @@ class Resolver:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def find_local(self, target: str) -> Found | None:
+        """Fast local-only lookup (OS UIA + native WinRT OCR, ~15-80ms, zero cloud calls)."""
+        if self.ax_query is None:
+            return None
+        t0 = time.perf_counter()
+        seq = self.ring.seq if self.ring is not None else 0
+        now_mono = time.perf_counter()
+        if (
+            seq > 0
+            and self._ax_cache_seq == seq
+            and self._ax_cache_cands is not None
+            and (now_mono - self._ax_cache_t) < 2.0
+        ):
+            cands = self._ax_cache_cands
+        else:
+            cands = await self.ax_query()
+            if cands is not None and seq > 0:
+                self._ax_cache_seq = seq
+                self._ax_cache_t = time.perf_counter()
+                self._ax_cache_cands = cands
+        if not cands:
+            return None
+        m = match_ax(target, cands)
+        if m:
+            c, s = m
+            self.stats["ax"] += 1
+            return self._found(c, "ax", t0, s)
+        return None
 
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),

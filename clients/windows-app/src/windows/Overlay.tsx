@@ -115,12 +115,16 @@ export function Overlay() {
       }, holdMs);
     });
 
-    // Skydive-style persistent Ghost Cursor: stays visibly alive on screen right where
-    // it last landed while Flare is active (gently resting/blinking), hiding ONLY when
-    // the session stops (`cur.active === false`).
+    // Skydive-style persistent Ghost Cursor with unobtrusive idle parking:
+    // stays visibly alive while Flare is active, and 650ms after finishing an
+    // action smoothly glides aside to a clean upper-right resting spot so the
+    // clicked content stays 100% unobstructed. Hides only when session stops.
     const enterRest = () => {
       lastClickRef.current = false;
       setResting(true);
+      const parkX = Math.round(window.innerWidth * 0.88);
+      const parkY = Math.round(Math.max(88, window.innerHeight * 0.14));
+      targetRef.current = { x: parkX, y: parkY };
     };
 
     const unCursor = api.onCursor((cur) => {
@@ -134,7 +138,7 @@ export function Overlay() {
         return;
       }
       setResting(false);
-      idleTimer = window.setTimeout(enterRest, 1800);
+      idleTimer = window.setTimeout(enterRest, 650);
       const dpr = window.devicePixelRatio || 1;
       const lx = Math.max(0, Math.min(window.innerWidth - 4, cur.x / dpr));
       const ly = Math.max(0, Math.min(window.innerHeight - 4, cur.y / dpr));

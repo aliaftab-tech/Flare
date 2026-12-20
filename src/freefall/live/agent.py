@@ -46,7 +46,8 @@ Tools:
     open "AppName"     open "https://..." (instant app/website launcher — NEVER click Start menu or search bar to open an app!)
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  @"target" is the SHORT exact visible label of an element ("Bilal", "Search", "Compose", "Send", "Subscribe") — keep it concise (1-3 words) so OS accessibility locates it in 15ms! Never write long positional prose or pixel coordinates.
+  @"target" is the SHORT exact visible label of an element ("Bilal", "Search", "Compose", "Send", "Voice message") — keep it concise (1-3 words) so local OS UIA/OCR locates it in ~80ms!
+  For textless icons (like WhatsApp's bottom-right Voice Microphone icon, Attachment icon, Play/Pause icon, or thumbnails), append your estimated `0-1000` grid coordinates right after the target in brackets: `click @"Voice message" [970 950]` (X=0..1000 left-to-right, Y=0..1000 top-to-bottom). Flare tries local UIA/OCR first, and if the icon has no text, uses your `[X Y]` instantly with ZERO extra delay! Never write raw pixel coordinates without `@"target"`.
   CRITICAL OS REASONING RULES (SKYDIVE MOUSE-FIRST EXPERIENCE):
   1. LOOK AT THE CURRENT SCREEN FIRST! Understand which app is currently focused and visible. If the requested app (WhatsApp, Chrome, YouTube, VS Code, etc.) is ALREADY visible on screen, NEVER call open "..." again — act directly inside it with the cursor! NEVER open web.whatsapp.com when the user says WhatsApp — always use open "WhatsApp" for the native desktop app.
   2. MOUSE-FIRST VISIBLE ACTIONS (LIKE SKYDIVE): When a browser or app with a search box is ALREADY open on screen and the user asks to search something (e.g. "search gold price in Pakistan"), NEVER silently launch a new URL with `open "https://..."` behind their back! Instead, visibly move the cursor and type in ONE chained `act()` call: e.g. `["click @\"Ask Google\"", "type \"gold price in Pakistan\"", "press enter"]` (or `["press ctrl+l", "type \"gold price in Pakistan\"", "press enter"]`). Only use `open "AppName"` when opening an app that is NOT visible on screen!
@@ -152,7 +153,7 @@ TOOLS = [
 ]
 
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
-REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
+REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)(?:\s*\[\s*(\d{1,4})\s*[,\s]\s*(\d{1,4})\s*\])?')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and
 # Guide's `point` (it shows a place, never acts), whose target is only the
 # word right after it: `point "instruction"` is text and stays verbatim.
@@ -550,13 +551,13 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self.direct_handled = False
+                self.handled_actions.clear()
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
-            if self._tool_tasks or getattr(s, "auto_scrolling", False):
-                self.direct_handled = True
             self._interrupt_tools()
             if getattr(s, "auto_scrolling", False):
                 await s.stop_auto_scroll()
@@ -795,8 +796,26 @@ class LiveAgent:
                     continue
                 parts.append(resolved[pos : m.start()])
                 desc = m.group(1) or m.group(2)
+                hint_x = m.group(4)
+                hint_y = m.group(5)
                 if desc:
-                    f = await self.resolver.find(desc)
+                    f = None
+                    if hint_x is not None and hint_y is not None:
+                        # Zero-second icon path: try local UIA+WinRT OCR (~80ms) first,
+                        # and if an icon has no text, use the live model's [X Y] 0-1000
+                        # visual coordinate hint immediately (ZERO 3s cloud grounder wait!).
+                        if self.resolver is not None and hasattr(self.resolver, "find_local"):
+                            f = await self.resolver.find_local(desc)
+                        if f is None:
+                            cur_frame = self.s.ring.newest()
+                            if cur_frame is not None:
+                                gx = max(0, min(1000, int(hint_x)))
+                                gy = max(0, min(1000, int(hint_y)))
+                                px = max(0, min(cur_frame.width - 1, round(gx * cur_frame.width / 1000)))
+                                py = max(0, min(cur_frame.height - 1, round(gy * cur_frame.height / 1000)))
+                                f = Found(px, py, desc, "live-hint", 0.0, 0.9)
+                    if f is None:
+                        f = await self.resolver.find(desc)
                     if f is None:
                         return None, f"could not find {desc!r} on screen"
                     self._ref(f)
@@ -881,31 +900,12 @@ class LiveAgent:
                     await self.s.emit("say", text=msg)
                     return {"ok": False, "done": done, "error": msg}
                 has_open = False
+                await self.s.emit("computer.label.updated", label="Working", detail=None)
                 for line in batch:
                     raw_line = line.strip()
                     low_line = raw_line.lower()
-                    # Emit live human-readable status to Drop Buddy pill!
                     if low_line.startswith("open "):
-                        tgt = raw_line[5:].strip().strip('"').strip("'")
-                        for dom, friendly in (("youtube.com", "YouTube"), ("mail.google.com", "Gmail"), ("google.com", "Google"), ("chatgpt.com", "ChatGPT"), ("github.com", "GitHub")):
-                            if dom in tgt.lower():
-                                tgt = friendly
-                                break
-                        await self.s.emit("computer.label.updated", label="Working", detail=f"Opening {tgt[:22]}...")
                         has_open = True
-                    elif low_line.startswith("scroll"):
-                        d_txt = "up" if " up" in low_line else "down"
-                        await self.s.emit("computer.label.updated", label="Working", detail=f"Scrolling {d_txt}...")
-                    elif low_line.startswith("type "):
-                        await self.s.emit("computer.label.updated", label="Working", detail="Typing...")
-                    elif low_line.startswith("press "):
-                        k_txt = raw_line[6:].strip()
-                        await self.s.emit("computer.label.updated", label="Working", detail=f"Pressing {k_txt[:16]}...")
-                    elif "@" in raw_line:
-                        m_ref = REF.search(raw_line)
-                        desc_txt = (m_ref.group(1) or m_ref.group(2) or "") if m_ref else ""
-                        if desc_txt:
-                            await self.s.emit("computer.label.updated", label="Working", detail=f"Clicking {desc_txt[:20]}...")
 
                     if verify and self.frame_held(self.s.ring.newest()):
                         return {"ok": False, "done": done, "error": "Screen sharing is on hold."}
@@ -942,7 +942,9 @@ class LiveAgent:
                                 "error": "Action sent once. Screen result unconfirmed. Stop and do not retry.",
                             }
                 if has_open:
+                    await self.s.emit("computer.label.updated", label="Listening", detail=None)
                     return {"ok": True, "done": done, "note": "Open sent once. Check the target before continuing."}
+                await self.s.emit("computer.label.updated", label="Listening", detail=None)
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:

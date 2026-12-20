@@ -62,7 +62,7 @@ class GeminiLiveBackend:
         *,
         api_key: str | None,
         base_url: str = DEFAULT_BASE_URL,
-        silence_ms: int | None = 220,
+        silence_ms: int | None = 350,
         end_of_speech_sensitivity: str | None = "END_SENSITIVITY_HIGH",
         proactive_video: bool = False,
         thinking_level: str | None = None,

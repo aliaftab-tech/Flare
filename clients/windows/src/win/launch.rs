@@ -17,11 +17,16 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SW_SHOWNORMAL,
-    SetForegroundWindow, ShowWindow,
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_NamePropertyId,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
+    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+};
+use windows::core::PCWSTR;
 
 #[link(name = "shell32")]
 unsafe extern "system" {
@@ -411,6 +416,68 @@ fn check_recent_open(key: &str) -> bool {
     false
 }
 
+/// Fast (~12ms) lookup of a pinned or running app icon on the Windows Taskbar
+/// (`Shell_TrayWnd`) so Flare's Ghost Cursor visibly glides down and clicks the
+/// Taskbar icon just like Skydive when opening WhatsApp, Chrome, VS Code, etc.
+fn find_taskbar_icon_center(query: &str) -> Option<(f64, f64)> {
+    let q_norm = normalize(query);
+    if q_norm.len() < 2 {
+        return None;
+    }
+    let class = to_wide("Shell_TrayWnd");
+    // SAFETY: NUL-terminated UTF-16 class name.
+    let tray = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }.ok()?;
+    if tray.0.is_null() {
+        return None;
+    }
+    // SAFETY: COM MTA is initialized by win::init.
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let cache = uia.CreateCacheRequest().ok()?;
+        let _ = cache.AddProperty(UIA_NamePropertyId);
+        let _ = cache.AddProperty(UIA_BoundingRectanglePropertyId);
+        cache.SetTreeScope(TreeScope_Subtree).ok()?;
+        cache.SetTreeFilter(&uia.ControlViewCondition().ok()?).ok()?;
+        let root = uia.ElementFromHandleBuildCache(tray, &cache).ok()?;
+
+        let mut stack = vec![root];
+        let mut visited = 0usize;
+        while let Some(el) = stack.pop() {
+            visited += 1;
+            if visited > 140 {
+                break;
+            }
+            if let Ok(name) = el.CachedName() {
+                let n = normalize(&name.to_string());
+                if !n.is_empty() && (n == q_norm || n.contains(&q_norm)) {
+                    if let Ok(r) = el.CachedBoundingRectangle() {
+                        let w = r.right - r.left;
+                        let h = r.bottom - r.top;
+                        if w >= 16 && h >= 16 && w <= 260 && h <= 120 {
+                            return Some(((r.left + r.right) as f64 * 0.5, (r.top + r.bottom) as f64 * 0.5));
+                        }
+                    }
+                }
+            }
+            if let Ok(children) = el.GetCachedChildren() {
+                let len = children.Length().unwrap_or(0).min(48);
+                for i in 0..len {
+                    if let Ok(c) = children.GetElement(i) {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn glide_to_taskbar_if_visible(query: &str) {
+    if let Some((tx, ty)) = find_taskbar_icon_center(query) {
+        super::input::glide_ghost_visual(tx, ty, true);
+    }
+}
+
 /// Open or bring to front an app, folder, or safe URL on Windows.
 pub fn open_target(raw_name: &str) -> Result<String, String> {
     let name = raw_name.trim().trim_matches('"').trim();
@@ -431,7 +498,10 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
         _ => None,
     };
     if let Some(hint) = focus_hint
-        && let Some(focused) = focus_running_window(hint)
+        && let Some(focused) = {
+            glide_to_taskbar_if_visible(hint);
+            focus_running_window(hint)
+        }
     {
         let _ = check_recent_open(&dkey);
         return Ok(focused);
@@ -469,7 +539,9 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
         return Ok(name.to_string());
     }
 
-    // 3. Instant bring-to-front if the app already has a window open (~10 ms!).
+    // 3. Instant bring-to-front if the app already has a window open (~10 ms!),
+    //    with visible Skydive-style Taskbar cursor glide when the icon is on the Taskbar.
+    glide_to_taskbar_if_visible(name);
     if let Some(focused) = focus_running_window(name) {
         return Ok(focused);
     }
