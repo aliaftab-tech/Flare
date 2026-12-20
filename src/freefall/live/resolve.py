@@ -24,7 +24,7 @@ from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
 
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
+TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 BUTTON_ROLES = {
     "AXButton",
     "AXMenuButton",
@@ -34,6 +34,12 @@ BUTTON_ROLES = {
     "AXRadioButton",
     "AXTab",
     "AXMenuItem",
+    "button",
+    "link",
+    "checkbox",
+    "radio",
+    "tab",
+    "menuitem",
 }
 ROLE_WORDS: dict[str, set[str]] = {
     "field": TEXT_ROLES,
@@ -43,10 +49,11 @@ ROLE_WORDS: dict[str, set[str]] = {
     "searchbox": TEXT_ROLES,
     "bar": TEXT_ROLES,
     "button": BUTTON_ROLES,
-    "link": {"AXLink"},
-    "checkbox": {"AXCheckBox"},
-    "tab": {"AXTab", "AXRadioButton"},
-    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "icon": BUTTON_ROLES,
+    "link": {"AXLink", "link"},
+    "checkbox": {"AXCheckBox", "checkbox"},
+    "tab": {"AXTab", "AXRadioButton", "tab", "radio"},
+    "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem", "menuitem", "button"},
 }
 ORDINALS = {
     "first": 1,
@@ -98,7 +105,21 @@ STOP = {
     "tap",
 }
 INTERACTIVE = (
-    TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
+    TEXT_ROLES
+    | BUTTON_ROLES
+    | {
+        "AXCell",
+        "AXRow",
+        "AXMenuBarItem",
+        "AXDisclosureTriangle",
+        "AXImage",
+        "AXStaticText",
+        "cell",
+        "row",
+        "slider",
+        "text",
+        "document",
+    }
 )
 
 
@@ -252,25 +273,29 @@ class ProviderGrounder:
         pt = await self._ask_point(target, frame)
         if pt is None:
             return None
-        # Pass 2 (Zoom-Crop Precision Grounding) ONLY for genuinely tiny click targets
-        # (tab X close button, tiny checkboxes/toggles, window min/max) so normal buttons
-        # and chats resolve in a single fast ~1s call instead of 2 sequential calls.
+        # Pass 2 (Zoom-Crop Precision Grounding) for small, dense, or precision UI targets
+        # (tab buttons, icons, close X, chat rows, toggles, player/send controls) so clicks
+        # land on the exact visual center instead of missing by 20-60px.
         if (
             frame.width >= 640
             and frame.height >= 400
-            and re.search(r"\b(x|close|checkbox|toggle|minimize|minimise|maximize|maximise)\b", target, re.I)
+            and re.search(
+                r"(\+|\b(x|close|new\s*tab|plus|tab|icon|button|chat|checkbox|toggle|minimize|minimise|maximize|maximise|menu|dot|play|pause|send|like|subscribe|settings|back|forward|refresh|reload)\b)",
+                target,
+                re.I,
+            )
         ):
             try:
                 from io import BytesIO
                 from PIL import Image
 
                 with Image.open(BytesIO(frame.jpeg)) as im:
-                    cw, ch = min(320, im.width), min(220, im.height)
+                    cw, ch = min(360, im.width), min(240, im.height)
                     x0 = max(0, min(im.width - cw, pt[0] - cw // 2))
                     y0 = max(0, min(im.height - ch, pt[1] - ch // 2))
                     patch = im.crop((x0, y0, x0 + cw, y0 + ch)).convert("RGB")
                     buf = BytesIO()
-                    patch.save(buf, "JPEG", quality=88)
+                    patch.save(buf, "JPEG", quality=90)
                 sub_frame = Frame(buf.getvalue(), cw, ch, frame.t)
                 refined = await self._ask_point(target, sub_frame)
                 if refined is not None:

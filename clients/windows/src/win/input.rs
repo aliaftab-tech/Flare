@@ -7,9 +7,11 @@
 //! and released (`keys::drive`, `Input::release_all`).
 
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use freefall_client_core::backend::Input;
+use freefall_client_core::lines::Button;
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -28,6 +30,264 @@ use super::{monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
+
+/// Live observer callback for Flare's independent Skydive-style Ghost Cursor overlay.
+/// Receives physical screen coordinates `(x, y)` and whether a click is landing right now.
+pub type PointerObserver = Box<dyn Fn(i32, i32, bool) + Send + Sync>;
+
+static AI_POINTER_OBSERVER: Mutex<Option<PointerObserver>> = Mutex::new(None);
+/// Persistent screen-pixel location of Flare's own Ghost Cursor so consecutive
+/// actions glide fluidly from where Flare last pointed (never snapping to center).
+static GHOST_POS: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+
+pub fn set_ai_pointer_observer(cb: Option<PointerObserver>) {
+    if let Ok(mut guard) = AI_POINTER_OBSERVER.lock() {
+        *guard = cb;
+    }
+    if let Ok(mut pos) = GHOST_POS.lock() {
+        *pos = None;
+    }
+}
+
+fn notify_ai_pointer(x: i32, y: i32, clicking: bool) {
+    if let Ok(guard) = AI_POINTER_OBSERVER.lock()
+        && let Some(cb) = guard.as_ref()
+    {
+        cb(x, y, clicking);
+    }
+}
+
+/// Smoothly glide Flare's independent Ghost Cursor overlay from its last position
+/// to `(tx, ty)` at ~110 Hz without moving the user's physical Windows mouse.
+/// Stops immediately if the user moves their physical mouse or presses a key.
+fn glide_ghost_to(tx: f64, ty: f64, will_click: bool) -> Result<(), String> {
+    let has_observer = AI_POINTER_OBSERVER
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+
+    let (sx, sy) = {
+        let mut guard = GHOST_POS.lock().unwrap_or_else(|e| e.into_inner());
+        let start = guard.unwrap_or_else(|| {
+            // First appearance: emerge smoothly from slightly above-center (near Drop Buddy).
+            // SAFETY: GetSystemMetrics is a plain read.
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN) as f64,
+                    GetSystemMetrics(SM_YVIRTUALSCREEN) as f64,
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as f64,
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as f64,
+                )
+            };
+            (vx + vw * 0.5, vy + (vh * 0.12).min(120.0))
+        });
+        *guard = Some((tx, ty));
+        start
+    };
+
+    if !has_observer {
+        // Headless CLI / tests without overlay: no need to sleep for visual frames.
+        return Ok(());
+    }
+
+    let dist = (tx - sx).hypot(ty - sy);
+    let steps: usize = if dist < 10.0 {
+        1
+    } else {
+        // Fast, snappy Skydive-like velocity: ~90 ms short hops, ~165 ms across screen.
+        (8.0 + dist.sqrt() * 0.28).round().clamp(8.0, 18.0) as usize
+    };
+    let base_user = monitor::pointer_epoch();
+
+    for i in 1..=steps {
+        if base_user != u64::MAX && monitor::pointer_epoch() != base_user {
+            return Err("interrupted: user took over the mouse".into());
+        }
+        let t = (i as f64) / (steps as f64);
+        // Cubic ease-out with subtle deceleration landing (1 - (1 - t)^3).
+        let inv = 1.0 - t;
+        let eased = 1.0 - inv * inv * inv;
+        let px = sx + (tx - sx) * eased;
+        let py = sy + (ty - sy) * eased;
+        notify_ai_pointer(px.round() as i32, py.round() as i32, false);
+        if i < steps {
+            std::thread::sleep(Duration::from_millis(9));
+        }
+    }
+    if will_click {
+        notify_ai_pointer(tx.round() as i32, ty.round() as i32, true);
+    }
+    Ok(())
+}
+
+fn mouse_move_record(x: f64, y: f64, screen: keys::VirtualScreen) -> Result<Record, String> {
+    let ax = keys::absolute(x, screen[0], screen[2])?;
+    let ay = keys::absolute(y, screen[1], screen[3])?;
+    Ok(Record::Mouse {
+        dx: ax,
+        dy: ay,
+        data: 0,
+        flags: keys::MOUSEEVENTF_MOVE | keys::MOUSEEVENTF_ABSOLUTE | keys::MOUSEEVENTF_VIRTUALDESK,
+    })
+}
+
+fn button_flags(button: Button, down: bool) -> u32 {
+    match (button, down) {
+        (Button::Left, true) => 0x0002,   // MOUSEEVENTF_LEFTDOWN
+        (Button::Left, false) => 0x0004,  // MOUSEEVENTF_LEFTUP
+        (Button::Right, true) => 0x0008,  // MOUSEEVENTF_RIGHTDOWN
+        (Button::Right, false) => 0x0010, // MOUSEEVENTF_RIGHTUP
+        (Button::Middle, true) => 0x0020, // MOUSEEVENTF_MIDDLEDOWN
+        (Button::Middle, false) => 0x0040,// MOUSEEVENTF_MIDDLEUP
+    }
+}
+
+/// Execute pointer events in Drive mode via Flare's independent Ghost Cursor +
+/// atomic `SendInput` (move -> click/scroll/drag -> instant restore to the user's
+/// physical cursor position).
+///
+/// Why this works everywhere (Chrome, Edge, YouTube, WhatsApp, Electron, Taskbar,
+/// Start Menu, games) while keeping the user's own mouse cursor in place:
+/// - Visually, ONLY Flare's Ghost Cursor glides across the screen.
+/// - Hardware-wise, `SendInput` delivers genuine OS input (unlike `PostMessageW`
+///   which Chromium/Electron/UWP silently drop), then restores the user's physical
+///   cursor to its exact saved `(x, y)` within milliseconds — tagged with `EXTRA_INFO`
+///   so our own input monitor ignores it.
+fn execute_ghost_pointer(
+    events: &[PlannedEvent],
+    screen: keys::VirtualScreen,
+    held: &mut Held,
+) -> Result<&'static str, String> {
+    let has_click = events
+        .iter()
+        .any(|e| matches!(e, PlannedEvent::MouseDown { .. }));
+    let first_move = events.iter().find_map(|e| match e {
+        PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+        _ => None,
+    });
+
+    // 1. Visually glide Flare's Ghost Cursor to the target BEFORE clicking.
+    if let Some((tx, ty)) = first_move {
+        glide_ghost_to(tx, ty, has_click)?;
+    }
+
+    // 2. Save the user's physical cursor position so we restore it immediately after.
+    let mut saved = POINT::default();
+    // SAFETY: GetCursorPos reads current physical cursor coordinates.
+    let has_saved = unsafe { GetCursorPos(&mut saved) }.is_ok();
+
+    let mut cur_x = first_move.map(|(x, _)| x).unwrap_or(saved.x as f64);
+    let mut cur_y = first_move.map(|(_, y)| y).unwrap_or(saved.y as f64);
+    let mut moved_hardware = false;
+    let mut click_count = 0usize;
+
+    for ev in events {
+        match *ev {
+            PlannedEvent::MouseMove { x, y } => {
+                // If this is a subsequent move inside a drag, glide the Ghost Cursor live too!
+                if moved_hardware && (x - cur_x).hypot(y - cur_y) >= 8.0 {
+                    let steps = 10usize;
+                    for i in 1..=steps {
+                        let t = (i as f64) / (steps as f64);
+                        let px = cur_x + (x - cur_x) * t;
+                        let py = cur_y + (y - cur_y) * t;
+                        let rec = mouse_move_record(px, py, screen)?;
+                        send(&[rec]);
+                        notify_ai_pointer(px.round() as i32, py.round() as i32, false);
+                        if let Ok(mut g) = GHOST_POS.lock() {
+                            *g = Some((px, py));
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                } else {
+                    let rec = mouse_move_record(x, y, screen)?;
+                    if send(&[rec]) == 0 {
+                        return Err("input: Windows blocked mouse move".into());
+                    }
+                    // Brief hover settle so Chromium/Electron/Win32 updates hit-test before click.
+                    if has_click {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                }
+                cur_x = x;
+                cur_y = y;
+                moved_hardware = true;
+                held.apply(ev);
+            }
+            PlannedEvent::MouseDown { button } => {
+                if click_count > 0 {
+                    // Brief inter-click gap for double/triple clicks.
+                    std::thread::sleep(Duration::from_millis(24));
+                }
+                let rec = Record::Mouse {
+                    dx: 0,
+                    dy: 0,
+                    data: 0,
+                    flags: button_flags(button, true),
+                };
+                if send(&[rec]) == 0 {
+                    return Err("input: Windows blocked mouse down".into());
+                }
+                held.apply(ev);
+                // Short hardware press duration so Win32/Chromium/Electron reliably
+                // fire click handlers before MouseUp and cursor restore.
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            PlannedEvent::MouseUp { button } => {
+                let rec = Record::Mouse {
+                    dx: 0,
+                    dy: 0,
+                    data: 0,
+                    flags: button_flags(button, false),
+                };
+                if send(&[rec]) == 0 {
+                    return Err("input: Windows blocked mouse up".into());
+                }
+                held.apply(ev);
+                click_count += 1;
+            }
+            PlannedEvent::Scroll { dx, dy } => {
+                let mut recs = Vec::new();
+                if dy != 0 {
+                    recs.push(Record::Mouse {
+                        dx: 0,
+                        dy: 0,
+                        data: (dy as i32).saturating_mul(120),
+                        flags: keys::MOUSEEVENTF_WHEEL,
+                    });
+                }
+                if dx != 0 {
+                    recs.push(Record::Mouse {
+                        dx: 0,
+                        dy: 0,
+                        data: (dx as i32).saturating_mul(120),
+                        flags: keys::MOUSEEVENTF_HWHEEL,
+                    });
+                }
+                if !recs.is_empty() && send(&recs) == 0 {
+                    return Err("input: Windows blocked scroll".into());
+                }
+            }
+            PlannedEvent::Sleep { ms } => {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Immediately restore the user's physical Windows cursor to its exact original spot
+    // (only when no mouse button is still intentionally held down).
+    if has_saved && moved_hardware && held.names().iter().all(|n| !n.starts_with("mouse")) {
+        if has_click {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        if let Ok(restore) = mouse_move_record(saved.x as f64, saved.y as f64, screen) {
+            let _ = send(&[restore]);
+        }
+    }
+
+    Ok("hid-events")
+}
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
 /// skips it and `release_all` lets go of it.
@@ -245,25 +505,25 @@ impl WinInput {
                 owned_by(front, target),
             )?;
         }
-        // Never send physical mouse records, including on a failed virtual action.
-        if events.iter().any(|e| matches!(e, PlannedEvent::MouseMove { .. }
-            | PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. } | PlannedEvent::Scroll { .. })) {
-            let Some(PlannedEvent::MouseMove { x, y }) = events.first() else {
-                return Err("virtual pointer requires a target".into());
-            };
-            if events.iter().skip(1).any(|e| matches!(e, PlannedEvent::MouseMove { .. }))
-                || events.iter().filter(|e| matches!(e, PlannedEvent::MouseDown { .. })).count()
-                   != events.iter().filter(|e| matches!(e, PlannedEvent::MouseUp { .. })).count() {
-                return Err("virtual pointer does not support held buttons or drags".into());
-            }
-            let point = POINT { x: x.floor() as i32, y: y.floor() as i32 };
-            let binding = foreground_at(point)?;
-            if target.is_some_and(|bound| bound != binding) {
-                return Err("off_target_window".into());
-            }
-            return background(events, binding);
-        }
         let (screen, front_layout) = screen_and_layout();
+        let has_pointer = events.iter().any(|e| {
+            matches!(
+                e,
+                PlannedEvent::MouseMove { .. }
+                    | PlannedEvent::MouseDown { .. }
+                    | PlannedEvent::MouseUp { .. }
+                    | PlannedEvent::Scroll { .. }
+            )
+        });
+        let has_keys = events.iter().any(|e| {
+            matches!(
+                e,
+                PlannedEvent::KeyDown { .. } | PlannedEvent::KeyUp { .. } | PlannedEvent::Unicode { .. }
+            )
+        });
+        if has_pointer && !has_keys {
+            return execute_ghost_pointer(events, screen, &mut self.held);
+        }
         let layout = self.held_layout.for_batch(front_layout);
         // Checked again before each typed character after the first (#939
         // review): Esc, a takeover, a held modifier or another window in

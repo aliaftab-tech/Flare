@@ -432,9 +432,10 @@ fn drive_click_presses_the_fixture_once_without_moving_windows_cursor() {
     if !enabled() { return; }
     use freefall_client_core::lines::Button;
     use freefall_client_core::plan::PlannedEvent::*;
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetDlgItem, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    };
     win::init().unwrap();
     let fixture = fixture();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -453,9 +454,14 @@ fn drive_click_presses_the_fixture_once_without_moving_windows_cursor() {
         unsafe { GetCursorPos(&mut at) }.unwrap();
         (at.x, at.y)
     };
-    let mut point = POINT { x: 170, y: 127 };
-    // SAFETY: the coordinate is inside the fixture's Press me button.
-    assert!(unsafe { ClientToScreen(hwnd, &mut point) }.as_bool());
+    let mut btn_rect = RECT::default();
+    // SAFETY: BUTTON_ID = 3 in freefall-fixture; reading its screen rect is DPI-safe.
+    let btn = unsafe { GetDlgItem(Some(hwnd), 3) }.expect("fixture Press me button");
+    unsafe { GetWindowRect(btn, &mut btn_rect) }.expect("button screen rect");
+    let point = POINT {
+        x: (btn_rect.left + btn_rect.right) / 2,
+        y: (btn_rect.top + btn_rect.bottom) / 2,
+    };
     let mut b = win::backends(None, false).unwrap();
     let before = cursor();
     b.input.post(&[

@@ -118,6 +118,8 @@ _CONT_SCROLL = re.compile(
 _SPEED_NUM = re.compile(r"\b(\d+(?:\.\d+)?)(?:\s*(?:x|×|(?:ki\s+)?speed))?(?!\w)", re.I)
 
 _GLOBAL_INSTANT_KEYS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"^(?:(?:open\s+)?(?:a\s+)?(?:new|naya)\s+tab(?:\s+(?:open\s+)?(?:karo|kro|kr|krdo|kardo|kholo|khol\s+do))?|(?:ek\s+)?(?:new|naya)\s+tab\s+(?:open\s+)?(?:karo|kro|kr|krdo|kardo|kholo|khol\s+do))$", re.I), "new_tab"),
+    (re.compile(r"^(?:close(?:\s+(?:this|the|current))?\s+tab|(?:ye|yeh|is|current)\s+tab\s+(?:close|band)\s*(?:karo|kro|kr|krdo|krde|kardo|karde)?|tab\s+(?:close|band)\s+(?:karo|kro|kr|krdo|krde|kardo|karde))$", re.I), "close_tab"),
     (re.compile(r"^(?:reopen(?:\s+(?:closed|last))?\s+tab|(?:pichla|closed)\s+tab\s+(?:wapas\s+)?(?:kholo|lao|open\s+kr))$", re.I), "reopen_tab"),
     (re.compile(r"^(?:(?:agla|next)\s+tab(?:\s+(?:pe|par)\s+jao)?)$", re.I), "next_tab"),
     (re.compile(r"^(?:(?:pichla|previous|prev)\s+tab(?:\s+(?:pe|par)\s+jao)?)$", re.I), "prev_tab"),
@@ -398,19 +400,20 @@ def match(
         name = re.sub(r"^(the|my)\s+", "", open_target, flags=re.I).strip()
         name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
         name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
-        if (
-            not name
-            or len(name) > MAX_OPEN_CHARS
-            or len(name.split()) > 3
-            or not _OPEN_NAME.match(name)
-            or _ARTICLE.match(name)
-            or _TASKY.search(name)
-            or _NON_APP_OPEN.search(name)
-            or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
-        ):
-            return None
-        site = _KNOWN_SITES.get(name.lower())
-        return Intent("open", text=site or name)
+        if not re.search(r"\btab\b", name, re.I):
+            if (
+                not name
+                or len(name) > MAX_OPEN_CHARS
+                or len(name.split()) > 3
+                or not _OPEN_NAME.match(name)
+                or _ARTICLE.match(name)
+                or _TASKY.search(name)
+                or _NON_APP_OPEN.search(name)
+                or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
+            ):
+                return None
+            site = _KNOWN_SITES.get(name.lower())
+            return Intent("open", text=site or name)
 
     # Continuous smooth scrolling (stop or start at speed, e.g. 0.8x)
     if _CONT_SCROLL_STOP.match(low):
@@ -450,7 +453,11 @@ def match(
         mod = "cmd" if mac else "control"
         for rx, action in _GLOBAL_INSTANT_KEYS:
             if rx.match(low):
+                if action in ("new_tab", "close_tab") and app is not None and not _is_browser(app):
+                    continue
                 key_map = {
+                    "new_tab": (mod, "t"),
+                    "close_tab": (mod, "w"),
                     "reopen_tab": (mod, "shift", "t"),
                     "next_tab": ("control", "tab"),
                     "prev_tab": ("control", "shift", "tab"),

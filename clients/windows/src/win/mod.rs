@@ -9,20 +9,29 @@ pub mod launch;
 pub mod monitor;
 pub mod probe;
 
+use std::sync::Once;
+
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 use crate::winlist;
 
+static MTA_KEEPALIVE: Once = Once::new();
+
 /// Once per process, on the thread that runs the session: per-monitor DPI
 /// awareness (every coordinate is a physical pixel) and a COM apartment.
+/// Also pins the process MTA with `CoIncrementMTAUsage` so cached WinRT
+/// activation factories never dangle when a session or test thread exits.
 pub fn init() -> Result<(), String> {
     // SAFETY: process-wide settings, called before any window or COM object.
     unsafe {
         // Fails when already set (by a manifest): fine either way.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        MTA_KEEPALIVE.call_once(|| {
+            let _ = CoIncrementMTAUsage();
+        });
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         if hr.is_err() {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
@@ -108,6 +117,11 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
 /// Send a wheel message to the foreground client without moving the system pointer.
 pub fn scroll_wheel_smooth(delta: i32) -> bool {
     input::scroll_wheel_smooth(delta)
+}
+
+/// Register a live observer for Flare's independent Skydive-style Ghost Cursor.
+pub fn set_ai_pointer_observer(cb: Option<input::PointerObserver>) {
+    input::set_ai_pointer_observer(cb);
 }
 
 /// Monotonic count of real user mouse/keyboard input events (ignores Flare's own SendInput).

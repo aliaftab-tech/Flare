@@ -99,6 +99,8 @@ pub fn spawn_session(
                 rx,
                 tx_audio,
             );
+            #[cfg(windows)]
+            freefall_windows::win::set_ai_pointer_observer(None);
             let _ = app.emit(
                 "freefall:cursor",
                 AiCursorEvent {
@@ -191,17 +193,21 @@ fn append_step(s: &mut SessionSnapshot, label: String, status: &str, detail: Opt
     }
 }
 
-fn ensure_overlay_visible(app: &AppHandle) {
+fn ensure_overlay_visible(app: &AppHandle) -> (i32, i32) {
     if let Some(win) = app.get_webview_window("overlay") {
+        let mut origin = (0, 0);
         if let Ok(Some(monitor)) = win.primary_monitor() {
             let pos = monitor.position();
             let size = monitor.size();
+            origin = (pos.x, pos.y);
             let _ = win.set_position(*pos);
             let _ = win.set_size(*size);
         }
         let _ = win.set_ignore_cursor_events(true);
         let _ = win.show();
+        return origin;
     }
+    (0, 0)
 }
 
 #[cfg(windows)]
@@ -321,8 +327,35 @@ fn run_loop(
 
     let mut client = Client::new(cfg, transport, backends);
     #[cfg(windows)]
-    if let Some(m) = monitor {
-        client.set_user_monitor(Box::new(move || m.drain()));
+    {
+        if let Some(m) = monitor {
+            client.set_user_monitor(Box::new(move || m.drain()));
+        }
+        // Wire live 100 Hz Skydive-style Ghost Cursor observer to the transparent overlay.
+        let app_ptr = app.clone();
+        let last_emit = Arc::new(Mutex::new((Instant::now() - Duration::from_secs(1), (0i32, 0i32), false)));
+        freefall_windows::win::set_ai_pointer_observer(Some(Box::new(move |x, y, clicking| {
+            let mut st = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if !clicking && st.2 && now.duration_since(st.0) < Duration::from_millis(9) {
+                return;
+            }
+            if !st.2 || now.duration_since(st.0) > Duration::from_secs(2) {
+                st.1 = ensure_overlay_visible(&app_ptr);
+                st.2 = true;
+            }
+            st.0 = now;
+            let (ox, oy) = st.1;
+            let _ = app_ptr.emit(
+                "freefall:cursor",
+                AiCursorEvent {
+                    x: x - ox,
+                    y: y - oy,
+                    clicking,
+                    active: true,
+                },
+            );
+        })));
     }
     #[cfg(not(windows))]
     let _ = monitor;
@@ -895,9 +928,6 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::Label { label, detail } => {
-                        if matches!(label.as_str(), "Listening" | "Ready" | "Idle") && !client.stopped() {
-                            let _ = app.emit("freefall:cursor-home", ());
-                        }
                         let mut s = snapshot.lock().unwrap();
                         s.buddy_state = label_to_buddy(&label).into();
                         if let Some(ref d) = detail
@@ -1042,12 +1072,12 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::PointerTarget { x, y, clicking } => {
-                        ensure_overlay_visible(&app);
+                        let (ox, oy) = ensure_overlay_visible(&app);
                         let _ = app.emit(
                             "freefall:cursor",
                             AiCursorEvent {
-                                x: x.round() as i32,
-                                y: y.round() as i32,
+                                x: x.round() as i32 - ox,
+                                y: y.round() as i32 - oy,
                                 clicking,
                                 active: true,
                             },
@@ -1064,7 +1094,6 @@ fn run_loop(
                         // Let the target window repaint briefly (~70 ms), then push a fresh frame.
                         burst_until = Instant::now() + Duration::from_millis(900);
                         post_action_capture_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(70));
-                        let _ = app.emit("freefall:cursor-home", ());
                     }
                     SessionEvent::ContinuousScroll { active, direction, speed } => {
                         if active {
