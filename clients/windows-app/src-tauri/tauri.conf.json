@@ -118,6 +118,12 @@
     ],
     "shortDescription": "Flare — voice and screen AI desktop agent for Windows",
     "copyright": "Copyright © 2026 Ali Aftab",
-    "category": "Productivity"
+    "category": "Productivity",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "installMode": "currentUser"
+      }
+    }
   }
 }
