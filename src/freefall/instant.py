@@ -62,7 +62,14 @@ _NON_APP_OPEN = re.compile(
     re.I,
 )
 # Fast website shortcuts ("open youtube", "gmail kholo", "chatgpt open kr")
+VIDEO_FEEDS = {
+    "shorts": "https://www.youtube.com/shorts/",
+    "youtube shorts": "https://www.youtube.com/shorts/",
+    "reels": "https://www.instagram.com/reels/",
+    "instagram reels": "https://www.instagram.com/reels/",
+}
 _KNOWN_SITES: dict[str, str] = {
+    **VIDEO_FEEDS,
     "youtube": "https://www.youtube.com",
     "google": "https://www.google.com",
     "gmail": "https://mail.google.com",
@@ -102,7 +109,7 @@ _SCROLL_WORDS = frozenset(
 )
 _CONT_SCROLL = re.compile(
     r"\b(?:continuous(?:ly)?|continious|lagatar)\b.*\bscroll(?:ing)?\b|\b(?:keep scrolling|auto[ -]scroll)\b"
-    r"|\bscroll(?:ing)?\b.*\b(?:continuous(?:ly)?|continious|lagatar|speed)\b"
+    r"|\bscroll(?:ing)?\b.*\b(?:continuous(?:ly)?|continious|lagatar)\b"
     r"|\b(?:slow|fast|smooth)\s+continuous\s+scroll\b",
     re.I,
 )
@@ -360,6 +367,23 @@ def match(
             return None
         return Intent("type", text=body)
 
+    # Unqualified wheel commands should not inherit a sidebar's pointer.
+    step = re.fullmatch(
+        r"(?:(?:shorts?|reels?|video) (?:m|mein|pe|par) )?"
+        r"(?:(up|down|upar|ooper|neeche|niche) )?scro+l+(?: (up|down|upar|ooper|neeche|niche))?"
+        r"(?: (?:kr|kro|kar|karo|kardo|krdo|kar do|kr do|once))?", low
+    )
+    if step and not (step[1] and step[2]) and low not in {"scroll up", "scroll down"}:
+        sign = -1 if (step[1] or step[2]) in {"up", "upar", "ooper"} else 1
+        return Intent("scroll", text="center", dy=sign * NOTCH_PX)
+    if re.fullmatch(
+        r"(?:(?:\d+(?:\.\d+)? (?:ki )?)?speed (?:m|me|mein|se) scroll|"
+        r"scroll (?:\d+(?:\.\d+)? (?:ki )?)?speed(?: (?:m|me|mein|se))?)(?: (?:kr|kro|kar|karo))?", low
+    ):
+        return Intent("scroll", text="center", dy=NOTCH_PX)
+    if re.fullmatch(r"(next|previous|prev|agli|agla|pichli|pichla) (?:shorts?|reels?)", low):
+        return Intent("scroll", text="center", dy=NOTCH_PX if low.startswith(("next", "ag")) else -NOTCH_PX)
+
     open_target: str | None = None
     if verb == "open" and rest:
         open_target = re.sub(r"^(?:kr|kar|karo|kro|krdo|kardo|kar\s+do|kr\s+do)\s+", "", rest, flags=re.I).strip()
@@ -528,6 +552,18 @@ def _scaled(v: int, k: float) -> int:
     return int(math.copysign(max(40, round(abs(v) * k)), v))
 
 
+def feed_step(text: str, in_feed: bool) -> Intent | None:
+    """Single wheel detent, independent of any voice pointer over the sidebar."""
+    if not in_feed:
+        return None
+    words = text.lower().strip().rstrip(".!")
+    if words in {"up", "upar", "ooper", "scroll up", "upar karo", "upar kr"}:
+        return Intent("scroll", text="center", dy=-NOTCH_PX)
+    if words in {"down", "neeche", "niche", "scroll down", "next"}:
+        return Intent("scroll", text="center", dy=NOTCH_PX)
+    return None
+
+
 def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | None = None) -> list[str]:
     """Command lines for `intent` on a frame of `width` x `height` pixels.
 
@@ -543,6 +579,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     x, y = pointer if pointer is not None else (width // 2, height // 2)
     k = intent.kind
     if k == "scroll":
+        if intent.text == "center":
+            x, y = width // 2, height // 2
         dy = intent.dy
         if intent.pages:
             dy = int(math.copysign(max(NOTCH_PX, round(abs(intent.pages) * height * PAGE_FRACTION)), intent.pages))
@@ -558,7 +596,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
             raise InstantError(error)
         if len(intent.text) > MAX_LINK_CHARS:
             raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
-        return ["open " + quote(intent.text)]
+        lines = ["open " + quote(intent.text)]
+        if intent.text in VIDEO_FEEDS.values():
+            lines.append(f"move {width // 2} {height // 2}")
+        return lines
     if k == "click":
         if pointer is None:
             raise InstantError(

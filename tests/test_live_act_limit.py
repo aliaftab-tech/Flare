@@ -100,3 +100,18 @@ def test_waiting_for_a_reply_does_not_extend_the_checked_batch():
     act.side_effect = acknowledge
     reply = asyncio.run(agent.tool_act(lines))
     assert reply["ok"] and len(reply["done"]) == act.await_count == ACT_LINE_LIMIT
+
+
+def test_one_spoken_scroll_overrides_continuous_tool_and_duplicate_calls():
+    from freefall.types import Frame
+
+    async def run():
+        agent, act, _, _ = recording_agent()
+        agent.s.ring.push(Frame(b"sample", 800, 600, 0.0))
+        agent.s.stop_auto_scroll = AsyncMock()
+        agent.user_text = "scroll karo"
+        await agent._tool(LiveEvent("tool_call", name="scroll_continuous", args={"active": True}))
+        await agent._tool(LiveEvent("tool_call", name="act", args={"lines": ["scroll 10 20 0 900"]}))
+        act.assert_awaited_once_with(["scroll 400 300 0 120"])
+
+    asyncio.run(run())

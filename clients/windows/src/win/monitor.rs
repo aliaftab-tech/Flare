@@ -43,6 +43,13 @@ pub fn user_input_count() -> u64 {
     USER_INPUT.load(Ordering::SeqCst)
 }
 
+// Motion should interrupt glides and auto-scroll, but not typing.
+static MOVES: AtomicU64 = AtomicU64::new(0);
+
+pub fn pointer_epoch() -> u64 {
+    user_input_count().saturating_add(MOVES.load(Ordering::SeqCst))
+}
+
 fn forward(e: Option<UserEvent>) {
     if let Some(e) = &e
         && hooks::counts_as_user_input(e)
@@ -71,6 +78,11 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if wparam.0 as u32 == windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE
+            && m.dwExtraInfo != crate::keys::EXTRA_INFO
+        {
+            MOVES.fetch_add(1, Ordering::SeqCst);
+        }
         forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
     }
     // SAFETY: as above.
