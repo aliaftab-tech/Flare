@@ -958,11 +958,17 @@ class LiveAgent:
                     verb = low_line.split()[0]
                     if self.resolver is not None and hasattr(self.resolver, "invalidate_cache"):
                         self.resolver.invalidate_cache()
-                    # Fast chained execution (like Skydive): don't burn 650ms waiting for a
-                    # frame diff between `click` -> `type` -> `press enter` inside one batch!
-                    # Always verify `open`, `scroll`, or the final line of a batch.
-                    needs_verify = verify and verb in {"open", "scroll", "click", "double", "drag", "press", "type"} and (
-                        is_last or verb in {"open", "scroll"} or not next_low.startswith(("type ", "press "))
+                    # Fast chained execution (like Skydive): skip the 450ms inter-line
+                    # frame wait ONLY for `click -> type` and `type -> press enter`
+                    # pairs inside one batch, while always verifying every other step.
+                    fast_chain = (
+                        (verb in {"click", "double"} and next_low.startswith("type "))
+                        or (verb == "type" and next_low in {"press enter", "press return"})
+                    )
+                    needs_verify = (
+                        verify
+                        and verb in {"open", "scroll", "click", "double", "drag", "press", "type"}
+                        and not fast_chain
                     )
                     if needs_verify:
                         self.refs.clear()
@@ -975,8 +981,8 @@ class LiveAgent:
                                 "ok": False, "done": done, "unconfirmed": True,
                                 "error": "Action sent once. Screen result unconfirmed. Stop and do not retry.",
                             }
-                    elif verify and verb in {"click", "double"} and next_low.startswith(("type ", "press ")):
-                        # Crisp 25ms OS focus settle before typing into the clicked field.
+                    elif verify and fast_chain:
+                        # Crisp 25ms OS focus settle before typing/submitting.
                         await asyncio.sleep(0.025)
                 if has_open:
                     await self.s.emit("computer.label.updated", label="Listening", detail=None)
