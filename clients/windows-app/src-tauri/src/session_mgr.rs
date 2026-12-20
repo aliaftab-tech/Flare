@@ -200,6 +200,31 @@ fn append_step(s: &mut SessionSnapshot, label: String, status: &str, detail: Opt
     }
 }
 
+fn show_ghost_cursor(app: &AppHandle, last_pointer_xy: &Arc<Mutex<Option<(i32, i32)>>>) {
+    let (ox, oy) = ensure_overlay_visible(app);
+    let (rx, ry) = if let Some((px, py)) = last_pointer_xy.lock().ok().and_then(|g| *g) {
+        (px - ox, py - oy)
+    } else if let Some(win) = app.get_webview_window("overlay")
+        && let Ok(Some(monitor)) = win.primary_monitor()
+    {
+        let size = monitor.size();
+        let scale = monitor.scale_factor();
+        // Skydive-style standby perch: right below the top-center Drop Buddy pill (never blocking center).
+        ((size.width as i32) / 2, (124.0 * scale).round() as i32)
+    } else {
+        (640, 124)
+    };
+    let _ = app.emit(
+        "freefall:cursor",
+        AiCursorEvent {
+            x: rx,
+            y: ry,
+            clicking: false,
+            active: true,
+        },
+    );
+}
+
 fn ensure_overlay_visible(app: &AppHandle) -> (i32, i32) {
     if let Some(win) = app.get_webview_window("overlay") {
         let mut origin = (0, 0);
@@ -435,17 +460,16 @@ fn run_loop(
     let mut burst_until = Instant::now();
     let mut vad_preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(16);
     let mut task_active = false;
-    // Snappy 220 ms screen refresh while an acting task runs so `_settle()` wakes up
-    // immediately instead of stalling; 850 ms during idle Live Voice.
-    let active_frame_interval = Duration::from_millis(220);
-    let live_idle_frame_interval = Duration::from_millis(850);
+    // Ultra-snappy 160 ms screen refresh while an acting task runs so `_fresh_view()` wakes
+    // up immediately; 750 ms during idle Live Voice.
+    let active_frame_interval = Duration::from_millis(160);
+    let live_idle_frame_interval = Duration::from_millis(750);
     let mut post_action_capture_at: Option<Instant> = None;
     // 60 Hz continuous smooth scrolling state: (direction: -1 down / +1 up, speed multiplier,
     // fractional accumulator, last tick instant, baseline user_input_count for instant stop).
     let mut continuous_scroll: Option<(i8, f64, f64, Instant, u64)> = None;
 
-    ensure_overlay_visible(&app);
-    let _ = app.emit("freefall:cursor-home", ());
+    show_ghost_cursor(&app, &last_pointer_xy);
 
     let _ = client.capture_once();
     let mut last_frame = Instant::now();
@@ -454,6 +478,8 @@ fn run_loop(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 SessionCmd::StartLive { provider, speak } => {
+                    client.resume();
+                    show_ghost_cursor(&app, &last_pointer_xy);
                     hands_free_on = false;
                     speech_gate = SpeechGate::default();
                     vad_preroll.clear();
@@ -495,6 +521,8 @@ fn run_loop(
                     // Universal hands-free VAD listening: works with ANY provider
                     // (NVIDIA NIM, Groq, OpenRouter, Claude, Ollama, Gemini) with zero
                     // realtime quota dependency!
+                    client.resume();
+                    show_ghost_cursor(&app, &last_pointer_xy);
                     live_on = true;
                     hands_free_on = true;
                     speech_gate = SpeechGate::default();
@@ -557,6 +585,8 @@ fn run_loop(
                     });
                 }
                 SessionCmd::StartPtt => {
+                    client.resume();
+                    show_ghost_cursor(&app, &last_pointer_xy);
                     let tx_in = tx_audio.clone();
                     let app_lv = app.clone();
                     let snap_lv = snapshot.clone();
@@ -645,6 +675,8 @@ fn run_loop(
                     }
                 }
                 SessionCmd::SendText(text) => {
+                    client.resume();
+                    show_ghost_cursor(&app, &last_pointer_xy);
                     // Make sure the Launcher is hidden before capturing so it never obscures
                     // WhatsApp/Chrome in the screenshot or steals keyboard focus from them.
                     let mut hid_launcher = false;
@@ -1143,9 +1175,9 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::CommandExecuted => {
-                        // Let the target window repaint briefly (~70 ms), then push a fresh frame.
+                        // Let the target window repaint briefly (~35 ms), then push a fresh frame.
                         burst_until = Instant::now() + Duration::from_millis(900);
-                        post_action_capture_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(70));
+                        post_action_capture_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(35));
                     }
                     SessionEvent::ContinuousScroll { active, direction, speed } => {
                         if active {

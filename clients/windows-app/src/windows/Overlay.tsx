@@ -115,12 +115,12 @@ export function Overlay() {
       }, holdMs);
     });
 
-    // Skydive-style idle fade: after 2.4s of inactivity, gently fade the Ghost Cursor
-    // out where it landed — NEVER snap back to block the center of the user's screen!
-    const fadeOut = () => {
+    // Skydive-style persistent Ghost Cursor: stays visibly alive on screen right where
+    // it last landed while Flare is active (gently resting/blinking), hiding ONLY when
+    // the session stops (`cur.active === false`).
+    const enterRest = () => {
       lastClickRef.current = false;
       setResting(true);
-      setCursorVisible(false);
     };
 
     const unCursor = api.onCursor((cur) => {
@@ -134,7 +134,7 @@ export function Overlay() {
         return;
       }
       setResting(false);
-      idleTimer = window.setTimeout(fadeOut, 2400);
+      idleTimer = window.setTimeout(enterRest, 1800);
       const dpr = window.devicePixelRatio || 1;
       const lx = Math.max(0, Math.min(window.innerWidth - 4, cur.x / dpr));
       const ly = Math.max(0, Math.min(window.innerHeight - 4, cur.y / dpr));

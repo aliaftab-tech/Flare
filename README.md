@@ -10,7 +10,7 @@
   <a href="https://github.com/aliaftab-tech/Flare/actions/workflows/ci.yml"><img src="https://github.com/aliaftab-tech/Flare/actions/workflows/ci.yml/badge.svg" alt="Windows CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?logo=windows" alt="Windows 10 and 11 x64">
-  <img src="https://img.shields.io/badge/version-0.4.3-FF705C" alt="Version 0.4.3">
+  <img src="https://img.shields.io/badge/version-0.4.4-FF705C" alt="Version 0.4.4">
   <img src="https://img.shields.io/badge/built%20by-Ali%20Aftab-18181E" alt="Built by Ali Aftab">
 </p>
 
@@ -51,14 +51,14 @@ Built from the ground up for Windows with a lean **Rust + Tauri v2** desktop she
 
 ## Install
 
-Version **0.4.3** ships natively for **Windows 10 & Windows 11 (x64)**.
+Version **0.4.4** ships natively for **Windows 10 & Windows 11 (x64)**.
 
 <p>
   <a href="https://github.com/aliaftab-tech/Flare/releases/latest"><img src="https://img.shields.io/badge/Download-Flare%20for%20Windows%20(.exe)-0078D4?style=for-the-badge&logo=windows" alt="Download Flare for Windows Installer"></a>
 </p>
 
 ### Option 1 — 1-Click Windows Installer (Recommended — No Python / Rust / Node Required)
-1. Download `Flare_0.4.3_x64-setup.exe` (and optional `SHA256SUMS.txt`) from the [Releases page](https://github.com/aliaftab-tech/Flare/releases/latest) — it bundles the signed Python 3.13 runtime and local brain inside one installer.
+1. Download `Flare_0.4.4_x64-setup.exe` (and optional `SHA256SUMS.txt`) from the [Releases page](https://github.com/aliaftab-tech/Flare/releases/latest) — it bundles the signed Python 3.13 runtime and local brain inside one installer.
 2. Launch **Flare** from the Start Menu or Desktop shortcut (or press **`Alt + Space`** anywhere).
 3. Open **Settings → Providers** and paste a free API key (**Gemini**, **NVIDIA NIM**, **Groq**, or **OpenRouter**).
 4. Flare stores the key encrypted in **Windows Credential Manager**, automatically fetches compatible vision models from that provider, and is ready to act immediately.
@@ -66,7 +66,7 @@ Version **0.4.3** ships natively for **Windows 10 & Windows 11 (x64)**.
 > **First run & Windows SmartScreen:** Flare is an independent open-source project and is not yet signed with a commercial EV code-signing certificate, so Windows Defender SmartScreen may show *"Windows protected your PC"* on the first launch.
 > - **Verify before running:** Check the download against `SHA256SUMS.txt` from the release page:
 >   ```powershell
->   Get-FileHash .\Flare_0.4.3_x64-setup.exe -Algorithm SHA256
+>   Get-FileHash .\Flare_0.4.4_x64-setup.exe -Algorithm SHA256
 >   ```
 > - **Run:** Click **More info → Run anyway** (only needed once).
 > - **Prefer zero trust?** Build 100% from source in ~2 minutes using Option 2 below.

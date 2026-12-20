@@ -867,6 +867,8 @@ class Session:
             case "draw.event":
                 self.draw_event(d)
             case "live.start":
+                # Starting/restarting live voice explicitly resumes any prior voice pause.
+                self.voice_paused = False
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
                 with suppress(LiveStartError):
@@ -1112,7 +1114,23 @@ class Session:
             await self.stop()
             return True
         if self.voice_paused:
-            if command in {"continue", "resume", "continue karo", "chalo"}:
+            if command in {
+                "continue",
+                "resume",
+                "unpause",
+                "unpause karo",
+                "unpause kr",
+                "continue karo",
+                "continue kr",
+                "chalo",
+                "chalu karo",
+                "chalu kr",
+                "shuru karo",
+                "start",
+                "start karo",
+                "on karo",
+                "wapas",
+            }:
                 self.voice_paused = False
                 await self.label("Listening")
             else:

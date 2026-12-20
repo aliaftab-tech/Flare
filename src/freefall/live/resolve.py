@@ -269,13 +269,19 @@ class ProviderGrounder:
                 return int(p.args["x"]), int(p.args["y"])
         return None
 
-    async def locate_som(
+    async def locate_unified(
         self, target: str, frame: Frame, candidates: list[dict]
-    ) -> dict | None:
-        """Set-of-Mark (SoM) grounding: draw numbered badges [1..N] over visible
-        interactive UIA boxes and ask the vision model for the discrete tag ID.
-        Returns the winning candidate dict (exact OS bounding box!) or None.
+    ) -> tuple[dict | None, tuple[int, int] | None]:
+        """Single-shot Unified SoM + Pixel Grounder (1 API call instead of 3-4!).
+
+        Draws numbered orange tags [1..36] over visible UIA controls and asks the VLM to:
+          - reply `#N` if the target matches a numbered box (returns exact OS box center!), OR
+          - reply `click X Y` directly in the SAME call if the target is visual/unlabeled
+            (e.g., YouTube thumbnail, web canvas, custom icon), OR
+          - reply `none` if not visible.
         """
+        from ..commands import GRID, NORM1000, coordinate_space, grid_to_frame
+
         usable = [
             c
             for c in candidates
@@ -285,8 +291,7 @@ class ProviderGrounder:
             and 0 <= c.get("y", -1) < frame.height
         ]
         if len(usable) < 2:
-            return None
-        # Keep reading order and cap at 36 crisp badges so labels never overlap unreadably.
+            return None, None
         usable.sort(key=lambda c: (round(c.get("y", 0) / 10), c.get("x", 0)))
         usable = usable[:36]
         try:
@@ -310,54 +315,72 @@ class ProviderGrounder:
                     draw.rectangle([tx, ty, tx + tw, ty + th], fill=(255, 92, 48))
                     draw.text((tx + 3, ty + 2), tag, fill=(255, 255, 255))
                 buf = BytesIO()
-                im.save(buf, "JPEG", quality=86)
+                im.save(buf, "JPEG", quality=85)
             som_frame = Frame(buf.getvalue(), frame.width, frame.height, frame.t)
         except Exception:
-            return None
+            return None, None
 
+        grid = coordinate_space(self.provider) == NORM1000
+        units = (
+            f"0-{GRID} grid (X left-to-right, Y top-to-bottom)"
+            if grid
+            else f"{frame.width}x{frame.height} pixels (X left-to-right, Y top-to-bottom)"
+        )
         legend = "\n".join(
             f"#{i}: {describe(c)}" for i, c in enumerate(usable, 1) if describe(c)
         )
         prompt = (
-            f"Find the exact numbered orange box matching: {target!r}.\n"
-            f"Visible labeled boxes:\n{legend[:1200]}\n\n"
-            f"Reply with ONLY `#N` (for example `#7`) if one of the numbered boxes matches, "
-            f"or `none` if the target is NOT inside any numbered box."
+            f"Locate: {target!r}.\n"
+            f"Labeled orange boxes:\n{legend[:1100]}\n\n"
+            f"Rules:\n"
+            f"- If a numbered orange box matches, reply ONLY `#N` (e.g. `#7`).\n"
+            f"- Otherwise, if the target is visible elsewhere on screen, reply ONLY `click X Y` in {units}.\n"
+            f"- If not visible, reply `none`."
         )
         msgs = [
             Message(
                 "system",
-                "You are a precise Set-of-Mark GUI selector. Output ONLY `#N` or `none`. Never guess if uncertain.",
+                "You are a fast, pinpoint GUI grounder. Reply with ONLY `#N`, `click X Y`, or `none`. No prose.",
             ),
             Message("user", prompt),
         ]
         text = ""
         self.calls += 1
-        async for chunk in self.provider.stream(msgs, images=[som_frame], max_tokens=24):
+        async for chunk in self.provider.stream(msgs, images=[som_frame], max_tokens=48):
             text += chunk
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
         self.output_tokens += getattr(t, "output_tokens", 0) or 0
-        m = re.search(r"#\s*(\d+)", text)
-        if not m:
-            return None
-        pick = int(m.group(1))
-        if 1 <= pick <= len(usable):
-            return usable[pick - 1]
-        return None
 
-    async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
-        pt = await self._ask_point(target, frame)
-        if pt is None:
-            return None
-        # Pass 2 (Zoom-Crop Precision Grounding) for small, dense, or precision UI targets
-        # (tab buttons, icons, close X, chat rows, toggles, player/send controls) so clicks
-        # land on the exact visual center instead of missing by 20-60px.
+        m = re.search(r"#\s*(\d+)", text)
+        if m:
+            pick = int(m.group(1))
+            if 1 <= pick <= len(usable):
+                return usable[pick - 1], None
+
+        for line in text.splitlines():
+            if grid:
+                p = parse_line(line, width=GRID + 1, height=GRID + 1)
+                p = grid_to_frame(p, frame.width, frame.height) if isinstance(p, Command) else p
+            else:
+                p = parse_line(line, width=frame.width, height=frame.height)
+            if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
+                return None, (int(p.args["x"]), int(p.args["y"]))
+        return None, None
+
+    async def locate_som(
+        self, target: str, frame: Frame, candidates: list[dict]
+    ) -> dict | None:
+        picked, _ = await self.locate_unified(target, frame, candidates)
+        return picked
+
+    async def _refine_zoom(self, target: str, frame: Frame, pt: tuple[int, int]) -> tuple[int, int]:
+        """Pass 2 Zoom-Crop precision refinement ONLY for genuinely tiny pixel targets."""
         if (
             frame.width >= 640
             and frame.height >= 400
             and re.search(
-                r"(\+|\b(x|close|new\s*tab|plus|tab|icon|button|chat|checkbox|toggle|minimize|minimise|maximize|maximise|menu|dot|play|pause|send|like|subscribe|settings|back|forward|refresh|reload)\b)",
+                r"(\+|\b(x|close|new\s*tab|plus|checkbox|toggle|minimize|minimise|maximize|maximise)\b)",
                 target,
                 re.I,
             )
@@ -380,6 +403,12 @@ class ProviderGrounder:
             except Exception:
                 pass
         return pt
+
+    async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
+        pt = await self._ask_point(target, frame)
+        if pt is None:
+            return None
+        return await self._refine_zoom(target, frame, pt)
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
@@ -529,25 +558,40 @@ class Resolver:
             if remaining <= 0:
                 break
             await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
-        if cands and self.chooser is not None:
+        frame = self.frame()
+        # Only run text-only chooser if we don't have a visual grounder; when a grounder
+        # IS available, `locate_unified` sees BOTH the screenshot AND numbered UIA boxes
+        # in ONE single fast API call (saving 1-2 full roundtrips!).
+        if cands and self.chooser is not None and (self.grounder is None or frame is None):
             c = await self._choose(target, cands)
             if c is not None:
                 self.stats["ax_choice"] += 1
                 return self._found(c, "ax+choice", t0, 0.8)
-        frame = self.frame()
         if self.grounder is not None and frame is not None:
-            # Tier 2: Set-of-Mark (SoM) numbered tag selection over visible UIA boxes
-            # gives exact OS bounding-box center pixels instead of pixel regression guesses!
-            if cands and len(cands) >= 2 and hasattr(self.grounder, "locate_som"):
+            # Tier 2 (FAST 1-SHOT): Unified Set-of-Mark + Pixel Grounder.
+            # Returns EITHER an exact OS UIA box (#N) OR direct visual coordinates (click X Y)
+            # in ONE single API call!
+            if cands and len(cands) >= 2 and hasattr(self.grounder, "locate_unified"):
                 try:
-                    async with asyncio.timeout(10):
-                        picked = await self.grounder.locate_som(target, frame, cands)
+                    async with asyncio.timeout(12):
+                        picked, pt = await self.grounder.locate_unified(target, frame, cands)
                 except Exception:
-                    picked = None
+                    picked, pt = None, None
                 if picked is not None:
                     self.stats["som"] += 1
-                    return self._found(picked, f"som:{self.grounder.name}", t0, 0.92)
-            # Tier 3: Visual coarse-to-fine Zoom-Crop pixel grounding (canvas/web/thumbnails).
+                    return self._found(picked, f"som:{self.grounder.name}", t0, 0.94)
+                if pt is not None:
+                    if hasattr(self.grounder, "_refine_zoom"):
+                        try:
+                            async with asyncio.timeout(10):
+                                pt = await self.grounder._refine_zoom(target, frame, pt)
+                        except Exception:
+                            pass
+                    self.stats["grounder"] += 1
+                    return Found(
+                        pt[0], pt[1], target, f"grounder:{self.grounder.name}", (time.perf_counter() - t0) * 1000, 0.82
+                    )
+            # Tier 3: Direct visual pixel grounding when UIA returned <2 boxes.
             try:
                 async with asyncio.timeout(15):
                     pt = await self.grounder.locate(target, frame)

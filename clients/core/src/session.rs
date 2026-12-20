@@ -482,6 +482,18 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// Resume a previously paused/stopped session when the user explicitly restarts
+    /// voice or sends a new command, so Flare never stays stuck in a zombie state.
+    pub fn resume(&mut self) {
+        if self.stopped {
+            self.stopped = false;
+            self.arbiter = InputArbiter::new();
+            self.queue.clear();
+            self.finished.clear();
+            self.wake = None;
+        }
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
