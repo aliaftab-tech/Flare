@@ -88,6 +88,8 @@ pub struct AppSettings {
     pub confirmations: bool,
     /// UI theme ("dark", "light", "system").
     pub theme: ThemeMode,
+    /// AI Ghost Cursor glide speed ("slow", "default", "fast").
+    pub cursor_speed: String,
 }
 
 impl Default for AppSettings {
@@ -112,6 +114,7 @@ impl Default for AppSettings {
             autostart: false,
             confirmations: false,
             theme: ThemeMode::Dark,
+            cursor_speed: "default".into(),
         }
     }
 }
@@ -162,6 +165,10 @@ pub struct PendingConfirm {
     pub confirm_id: String,
     pub summary: String,
     pub countdown_s: f64,
+    #[serde(default)]
+    pub target_x: Option<i32>,
+    #[serde(default)]
+    pub target_y: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

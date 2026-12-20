@@ -7,6 +7,7 @@
 //! and released (`keys::drive`, `Input::release_all`).
 
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -39,6 +40,44 @@ static AI_POINTER_OBSERVER: Mutex<Option<PointerObserver>> = Mutex::new(None);
 /// Persistent screen-pixel location of Flare's own Ghost Cursor so consecutive
 /// actions glide fluidly from where Flare last pointed (never snapping to center).
 static GHOST_POS: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+/// Glide speed multiplier stored as fixed-point thousandths (1000 = 1.0x Default,
+/// 650 = Slow, 1650 = Fast / Skydive Fastest).
+static CURSOR_SPEED_MILLIS: AtomicU64 = AtomicU64::new(1000);
+
+pub fn set_cursor_speed(multiplier: f64) {
+    let clamped = multiplier.clamp(0.4, 2.5);
+    CURSOR_SPEED_MILLIS.store((clamped * 1000.0).round() as u64, Ordering::Relaxed);
+}
+
+fn cursor_speed() -> f64 {
+    (CURSOR_SPEED_MILLIS.load(Ordering::Relaxed) as f64 / 1000.0).clamp(0.4, 2.5)
+}
+
+/// RAII guard ensuring the user's physical Windows cursor is ALWAYS restored to its
+/// saved `(x, y)` after an atomic hardware click/scroll, even if an error occurs mid-batch.
+struct CursorRestoreGuard {
+    saved: Option<POINT>,
+    screen: keys::VirtualScreen,
+    moved: bool,
+    wait_before_restore: bool,
+    armed: bool,
+}
+
+impl Drop for CursorRestoreGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && self.moved
+            && let Some(pt) = self.saved
+        {
+            if self.wait_before_restore {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            if let Ok(restore) = mouse_move_record(pt.x as f64, pt.y as f64, self.screen) {
+                let _ = send(&[restore]);
+            }
+        }
+    }
+}
 
 pub fn set_ai_pointer_observer(cb: Option<PointerObserver>) {
     if let Ok(mut guard) = AI_POINTER_OBSERVER.lock() {
@@ -91,12 +130,14 @@ fn glide_ghost_to(tx: f64, ty: f64, will_click: bool) -> Result<(), String> {
     }
 
     let dist = (tx - sx).hypot(ty - sy);
+    let speed = cursor_speed();
     let steps: usize = if dist < 10.0 {
         1
     } else {
-        // Fast, snappy Skydive-like velocity: ~90 ms short hops, ~165 ms across screen.
-        (8.0 + dist.sqrt() * 0.28).round().clamp(8.0, 18.0) as usize
+        // Scaled by user's Cursor Speed setting: Fast (~55-100ms), Default (~90-165ms), Slow (~150-260ms).
+        ((8.0 + dist.sqrt() * 0.28) / speed).round().clamp(5.0, 26.0) as usize
     };
+    let step_ms = (9.0 / speed).round().clamp(5.0, 14.0) as u64;
     let base_user = monitor::pointer_epoch();
 
     for i in 1..=steps {
@@ -111,7 +152,7 @@ fn glide_ghost_to(tx: f64, ty: f64, will_click: bool) -> Result<(), String> {
         let py = sy + (ty - sy) * eased;
         notify_ai_pointer(px.round() as i32, py.round() as i32, false);
         if i < steps {
-            std::thread::sleep(Duration::from_millis(9));
+            std::thread::sleep(Duration::from_millis(step_ms));
         }
     }
     if will_click {
@@ -171,21 +212,28 @@ fn execute_ghost_pointer(
         glide_ghost_to(tx, ty, has_click)?;
     }
 
-    // 2. Save the user's physical cursor position so we restore it immediately after.
+    // 2. Save the user's physical cursor position in a fail-safe RAII guard so it
+    // is ALWAYS restored immediately after — even if any SendInput call returns an error.
     let mut saved = POINT::default();
     // SAFETY: GetCursorPos reads current physical cursor coordinates.
-    let has_saved = unsafe { GetCursorPos(&mut saved) }.is_ok();
+    let saved_opt = unsafe { GetCursorPos(&mut saved) }.ok().map(|_| saved);
+    let mut restore_guard = CursorRestoreGuard {
+        saved: saved_opt,
+        screen,
+        moved: false,
+        wait_before_restore: has_click,
+        armed: true,
+    };
 
     let mut cur_x = first_move.map(|(x, _)| x).unwrap_or(saved.x as f64);
     let mut cur_y = first_move.map(|(_, y)| y).unwrap_or(saved.y as f64);
-    let mut moved_hardware = false;
     let mut click_count = 0usize;
 
     for ev in events {
         match *ev {
             PlannedEvent::MouseMove { x, y } => {
                 // If this is a subsequent move inside a drag, glide the Ghost Cursor live too!
-                if moved_hardware && (x - cur_x).hypot(y - cur_y) >= 8.0 {
+                if restore_guard.moved && (x - cur_x).hypot(y - cur_y) >= 8.0 {
                     let steps = 10usize;
                     for i in 1..=steps {
                         let t = (i as f64) / (steps as f64);
@@ -211,7 +259,7 @@ fn execute_ghost_pointer(
                 }
                 cur_x = x;
                 cur_y = y;
-                moved_hardware = true;
+                restore_guard.moved = true;
                 held.apply(ev);
             }
             PlannedEvent::MouseDown { button } => {
@@ -275,16 +323,11 @@ fn execute_ghost_pointer(
         }
     }
 
-    // 3. Immediately restore the user's physical Windows cursor to its exact original spot
-    // (only when no mouse button is still intentionally held down).
-    if has_saved && moved_hardware && held.names().iter().all(|n| !n.starts_with("mouse")) {
-        if has_click {
-            std::thread::sleep(Duration::from_millis(8));
-        }
-        if let Ok(restore) = mouse_move_record(saved.x as f64, saved.y as f64, screen) {
-            let _ = send(&[restore]);
-        }
+    // 3. Only skip cursor restore if a mouse button is intentionally still held down.
+    if held.names().iter().any(|n| n.starts_with("mouse")) {
+        restore_guard.armed = false;
     }
+    drop(restore_guard);
 
     Ok("hid-events")
 }

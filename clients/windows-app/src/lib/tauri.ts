@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type AppMode = "dry-run" | "background" | "drive" | "guide";
 export type CaptureMode = "full-screen" | "private-app";
 export type ThemeMode = "dark" | "light" | "system";
+export type CursorSpeed = "slow" | "default" | "fast";
 export type BuddyState = "idle" | "listening" | "thinking" | "working" | "paused" | "error" | "done";
 
 export interface AppSettings {
@@ -26,6 +27,7 @@ export interface AppSettings {
   autostart: boolean;
   confirmations: boolean;
   theme: ThemeMode;
+  cursor_speed?: CursorSpeed;
 }
 
 export interface TranscriptEntry {
@@ -38,6 +40,8 @@ export interface PendingConfirm {
   confirm_id: string;
   summary: string;
   countdown_s: number;
+  target_x?: number | null;
+  target_y?: number | null;
 }
 
 export interface TaskStepRecord {
@@ -78,6 +82,12 @@ export interface CursorPayload {
   y: number;
   clicking: boolean;
   active: boolean;
+}
+
+export interface SayOverlayPayload {
+  text: string;
+  x?: number | null;
+  y?: number | null;
 }
 
 export interface BrainStatus {
@@ -241,6 +251,8 @@ export const api = {
     listen<void>("freefall:ink-clear", () => cb()),
   onCursor: (cb: (cur: CursorPayload) => void): Promise<UnlistenFn> =>
     listen<CursorPayload>("freefall:cursor", (e) => cb(e.payload)),
+  onSayOverlay: (cb: (msg: SayOverlayPayload) => void): Promise<UnlistenFn> =>
+    listen<SayOverlayPayload>("freefall:say", (e) => cb(e.payload)),
   onLauncherOpened: (cb: () => void): Promise<UnlistenFn> =>
     listen<void>("freefall:launcher-opened", () => cb()),
   onLauncherClosing: (cb: () => void): Promise<UnlistenFn> =>

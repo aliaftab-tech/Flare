@@ -269,6 +269,83 @@ class ProviderGrounder:
                 return int(p.args["x"]), int(p.args["y"])
         return None
 
+    async def locate_som(
+        self, target: str, frame: Frame, candidates: list[dict]
+    ) -> dict | None:
+        """Set-of-Mark (SoM) grounding: draw numbered badges [1..N] over visible
+        interactive UIA boxes and ask the vision model for the discrete tag ID.
+        Returns the winning candidate dict (exact OS bounding box!) or None.
+        """
+        usable = [
+            c
+            for c in candidates
+            if c.get("w", 0) >= 6
+            and c.get("h", 0) >= 6
+            and 0 <= c.get("x", -1) < frame.width
+            and 0 <= c.get("y", -1) < frame.height
+        ]
+        if len(usable) < 2:
+            return None
+        # Keep reading order and cap at 36 crisp badges so labels never overlap unreadably.
+        usable.sort(key=lambda c: (round(c.get("y", 0) / 10), c.get("x", 0)))
+        usable = usable[:36]
+        try:
+            from io import BytesIO
+            from PIL import Image, ImageDraw
+
+            with Image.open(BytesIO(frame.jpeg)) as base:
+                im = base.convert("RGB")
+                draw = ImageDraw.Draw(im)
+                for idx, c in enumerate(usable, 1):
+                    x0 = max(0, int(c["x"]))
+                    y0 = max(0, int(c["y"]))
+                    x1 = min(im.width - 1, int(c["x"] + c["w"]))
+                    y1 = min(im.height - 1, int(c["y"] + c["h"]))
+                    draw.rectangle([x0, y0, x1, y1], outline=(255, 114, 70), width=2)
+                    tag = str(idx)
+                    tw = max(16, 7 * len(tag) + 6)
+                    th = 14
+                    tx = max(0, min(im.width - tw - 1, x0))
+                    ty = max(0, y0 - th if y0 >= th else y0)
+                    draw.rectangle([tx, ty, tx + tw, ty + th], fill=(255, 92, 48))
+                    draw.text((tx + 3, ty + 2), tag, fill=(255, 255, 255))
+                buf = BytesIO()
+                im.save(buf, "JPEG", quality=86)
+            som_frame = Frame(buf.getvalue(), frame.width, frame.height, frame.t)
+        except Exception:
+            return None
+
+        legend = "\n".join(
+            f"#{i}: {describe(c)}" for i, c in enumerate(usable, 1) if describe(c)
+        )
+        prompt = (
+            f"Find the exact numbered orange box matching: {target!r}.\n"
+            f"Visible labeled boxes:\n{legend[:1200]}\n\n"
+            f"Reply with ONLY `#N` (for example `#7`) if one of the numbered boxes matches, "
+            f"or `none` if the target is NOT inside any numbered box."
+        )
+        msgs = [
+            Message(
+                "system",
+                "You are a precise Set-of-Mark GUI selector. Output ONLY `#N` or `none`. Never guess if uncertain.",
+            ),
+            Message("user", prompt),
+        ]
+        text = ""
+        self.calls += 1
+        async for chunk in self.provider.stream(msgs, images=[som_frame], max_tokens=24):
+            text += chunk
+        t = getattr(self.provider, "timing", None)
+        self.input_tokens += getattr(t, "input_tokens", 0) or 0
+        self.output_tokens += getattr(t, "output_tokens", 0) or 0
+        m = re.search(r"#\s*(\d+)", text)
+        if not m:
+            return None
+        pick = int(m.group(1))
+        if 1 <= pick <= len(usable):
+            return usable[pick - 1]
+        return None
+
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
         pt = await self._ask_point(target, frame)
         if pt is None:
@@ -331,7 +408,16 @@ class Resolver:
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
-        self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
+        self.stats = {"ax": 0, "ax_choice": 0, "som": 0, "grounder": 0, "miss": 0}
+        # Frame-scoped 0 ms UIA element cache: reuse candidates when the screen frame
+        # has not advanced, avoiding redundant IPC roundtrips during chained commands.
+        self._ax_cache_seq: int | None = None
+        self._ax_cache_t: float = 0.0
+        self._ax_cache_cands: list[dict] | None = None
+
+    def invalidate_cache(self) -> None:
+        self._ax_cache_seq = None
+        self._ax_cache_cands = None
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
         return Found(
@@ -414,7 +500,20 @@ class Resolver:
             # A table can arrive while the client is answering ax.query.
             previous = self.elements.latest if self.elements is not None else None
             seq = self.ring.seq if self.ring is not None else 0  # a frame during the query wakes the retry
-            cands = await self.ax_query()
+            now_mono = time.perf_counter()
+            if (
+                seq > 0
+                and self._ax_cache_seq == seq
+                and self._ax_cache_cands is not None
+                and (now_mono - self._ax_cache_t) < 2.0
+            ):
+                cands = self._ax_cache_cands
+            else:
+                cands = await self.ax_query()
+                if cands is not None and seq > 0:
+                    self._ax_cache_seq = seq
+                    self._ax_cache_t = time.perf_counter()
+                    self._ax_cache_cands = cands
             if cands is None:  # client cannot answer AX queries
                 break
             m = match_ax(target, cands)
@@ -437,6 +536,18 @@ class Resolver:
                 return self._found(c, "ax+choice", t0, 0.8)
         frame = self.frame()
         if self.grounder is not None and frame is not None:
+            # Tier 2: Set-of-Mark (SoM) numbered tag selection over visible UIA boxes
+            # gives exact OS bounding-box center pixels instead of pixel regression guesses!
+            if cands and len(cands) >= 2 and hasattr(self.grounder, "locate_som"):
+                try:
+                    async with asyncio.timeout(10):
+                        picked = await self.grounder.locate_som(target, frame, cands)
+                except Exception:
+                    picked = None
+                if picked is not None:
+                    self.stats["som"] += 1
+                    return self._found(picked, f"som:{self.grounder.name}", t0, 0.92)
+            # Tier 3: Visual coarse-to-fine Zoom-Crop pixel grounding (canvas/web/thumbnails).
             try:
                 async with asyncio.timeout(15):
                     pt = await self.grounder.locate(target, frame)

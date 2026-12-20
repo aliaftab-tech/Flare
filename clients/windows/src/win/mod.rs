@@ -124,6 +124,20 @@ pub fn set_ai_pointer_observer(cb: Option<input::PointerObserver>) {
     input::set_ai_pointer_observer(cb);
 }
 
+/// Configure Flare's Ghost Cursor glide speed multiplier (`0.65` Slow, `1.0` Default, `1.65` Fast).
+pub fn set_cursor_speed(multiplier: f64) {
+    input::set_cursor_speed(multiplier);
+}
+
+/// Map a user-facing cursor speed preset (`"slow" | "default" | "fast"`) to its multiplier.
+pub fn cursor_speed_multiplier(preset: &str) -> f64 {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "slow" => 0.65,
+        "fast" | "fastest" => 1.65,
+        _ => 1.0,
+    }
+}
+
 /// Monotonic count of real user mouse/keyboard input events (ignores Flare's own SendInput).
 pub fn user_input_count() -> u64 {
     monitor::pointer_epoch()

@@ -13,6 +13,14 @@ interface Ripple {
   y: number;
 }
 
+interface SayBubble {
+  id: number;
+  fullText: string;
+  shownChars: number;
+  x: number;
+  y: number;
+}
+
 const CURSOR_SIZE = 38;
 // Exact upper-left pointing tip anchored right on the cursor hotspot!
 const TIP_OFFSET_X = CURSOR_SIZE * MASCOT_HOTSPOT_X;
@@ -28,6 +36,7 @@ const TIP_OFFSET_Y = CURSOR_SIZE * MASCOT_HOTSPOT_Y;
 export function Overlay() {
   const [items, setItems] = useState<DrawItem[]>([]);
   const [ripples, setRipples] = useState<Ripple[]>([]);
+  const [sayBubble, setSayBubble] = useState<SayBubble | null>(null);
   const [cursorVisible, setCursorVisible] = useState(false);
   const [resting, setResting] = useState(false);
   const [clicking, setClicking] = useState(false);
@@ -37,6 +46,7 @@ export function Overlay() {
   const targetRef = useRef({ x: -100, y: -100 });
   const posRef = useRef({ x: -100, y: -100 });
   const buddyRef = useRef<HTMLDivElement | null>(null);
+  const lockRingRef = useRef<HTMLDivElement | null>(null);
   const trailRefs = useRef<(HTMLDivElement | null)[]>([]);
   const historyRef = useRef<{ x: number; y: number }[]>([]);
   const lastClickRef = useRef(false);
@@ -65,6 +75,44 @@ export function Overlay() {
 
     const unClear = api.onInkClear(() => {
       setItems([]);
+      setSayBubble(null);
+    });
+
+    // Skydive-style borderless streaming on-screen text answers (e.g., disambiguations & notices).
+    let sayStreamTimer: number | undefined;
+    let sayFadeTimer: number | undefined;
+    let saySeq = 1;
+    const unSay = api.onSayOverlay((msg) => {
+      const clean = (msg.text || "").trim();
+      window.clearInterval(sayStreamTimer);
+      window.clearTimeout(sayFadeTimer);
+      if (!clean) {
+        setSayBubble(null);
+        return;
+      }
+      const dpr = window.devicePixelRatio || 1;
+      const fallbackX = Math.round(window.innerWidth * 0.5);
+      const fallbackY = Math.round(Math.min(window.innerHeight * 0.42, 340));
+      const rawX = typeof msg.x === "number" ? msg.x / dpr : fallbackX;
+      const rawY = typeof msg.y === "number" ? msg.y / dpr - 56 : fallbackY;
+      const lx = Math.max(180, Math.min(window.innerWidth - 180, rawX));
+      const ly = Math.max(96, Math.min(window.innerHeight - 96, rawY));
+      const id = saySeq++;
+      setSayBubble({ id, fullText: clean, shownChars: 2, x: lx, y: ly });
+      sayStreamTimer = window.setInterval(() => {
+        setSayBubble((prev) => {
+          if (!prev || prev.id !== id) return prev;
+          if (prev.shownChars >= prev.fullText.length) {
+            window.clearInterval(sayStreamTimer);
+            return prev;
+          }
+          return { ...prev, shownChars: Math.min(prev.fullText.length, prev.shownChars + 2) };
+        });
+      }, 28);
+      const holdMs = Math.max(3600, Math.min(7200, clean.length * 65 + 2200));
+      sayFadeTimer = window.setTimeout(() => {
+        setSayBubble((prev) => (prev && prev.id === id ? null : prev));
+      }, holdMs);
     });
 
     // Skydive-style idle fade: after 2.4s of inactivity, gently fade the Ghost Cursor
@@ -128,6 +176,18 @@ export function Overlay() {
         buddyRef.current.style.transform = `translate3d(${posRef.current.x - TIP_OFFSET_X}px, ${posRef.current.y - TIP_OFFSET_Y}px, 0)`;
       }
 
+      // Subtle Skydive-style target lock indicator while Ghost Cursor glides toward destination
+      if (lockRingRef.current) {
+        const dist = Math.hypot(dx, dy);
+        if (dist > 14 && targetRef.current.x > -20) {
+          lockRingRef.current.style.opacity = "0.75";
+          lockRingRef.current.style.transform = `translate3d(${targetRef.current.x - 8}px, ${targetRef.current.y - 8}px, 0) scale(1)`;
+        } else {
+          lockRingRef.current.style.opacity = "0";
+          lockRingRef.current.style.transform = `translate3d(${targetRef.current.x - 8}px, ${targetRef.current.y - 8}px, 0) scale(0.55)`;
+        }
+      }
+
       // Soft fading comet trail following behind the body center
       historyRef.current.unshift({ x: posRef.current.x + 14, y: posRef.current.y + 14 });
       if (historyRef.current.length > 6) historyRef.current.pop();
@@ -148,8 +208,11 @@ export function Overlay() {
       unSnap.then((fn) => fn());
       unDraw.then((fn) => fn());
       unClear.then((fn) => fn());
+      unSay.then((fn) => fn());
       unCursor.then((fn) => fn());
       window.clearTimeout(idleTimer);
+      window.clearInterval(sayStreamTimer);
+      window.clearTimeout(sayFadeTimer);
       timers.forEach((t) => window.clearTimeout(t));
     };
   }, []);
@@ -254,6 +317,48 @@ export function Overlay() {
           }
         })}
       </svg>
+
+      {/* Skydive-style borderless streaming on-screen text answer */}
+      {sayBubble && (
+        <div
+          className="absolute pointer-events-none select-none px-3.5 py-1.5 rounded-full transition-opacity duration-300"
+          style={{
+            left: sayBubble.x,
+            top: sayBubble.y,
+            transform: "translate(-50%, -50%)",
+            maxWidth: "min(480px, 72vw)",
+            background: "rgba(18, 19, 24, 0.78)",
+            backdropFilter: "blur(10px)",
+            border: "1px solid rgba(255, 255, 255, 0.14)",
+            boxShadow: "0 8px 24px rgba(0, 0, 0, 0.34)",
+            color: "#F8F8FA",
+            fontSize: 14,
+            fontWeight: 500,
+            lineHeight: 1.35,
+          }}
+        >
+          <span>{sayBubble.fullText.slice(0, sayBubble.shownChars)}</span>
+          <span
+            className="inline-block align-middle ml-1.5 w-2 h-2 rounded-full"
+            style={{
+              background: "#FF7246",
+              opacity: sayBubble.shownChars < sayBubble.fullText.length ? 1 : 0.65,
+            }}
+          />
+        </div>
+      )}
+
+      {/* Subtle target-lock ring showing exact click landing spot mid-glide */}
+      <div
+        ref={lockRingRef}
+        className="absolute top-0 left-0 w-4 h-4 rounded-full pointer-events-none will-change-transform transition-opacity duration-150"
+        style={{
+          opacity: 0,
+          border: "1.5px solid rgba(255, 114, 70, 0.85)",
+          background: "rgba(255, 114, 70, 0.14)",
+          boxShadow: "0 0 10px rgba(255, 114, 70, 0.45)",
+        }}
+      />
 
       {/* Click ripple rings */}
       {ripples.map((r) => (

@@ -44,11 +44,11 @@ export function Confirm() {
     return () => clearInterval(timer);
   }, [confirm?.confirm_id]);
 
-  // Allow instant Enter = Approve / Escape = Cancel on the confirmation pill.
+  // Allow instant Tab / Enter = Approve and Escape = Cancel (Skydive-style inline confirm pill).
   useEffect(() => {
     if (!confirm) return;
     const onKey = (e: KeyboardEvent) => {
-      if (remaining !== 0 && e.key === "Enter" && !(e.target instanceof HTMLButtonElement) && !e.repeat) {
+      if (remaining !== 0 && (e.key === "Tab" || (e.key === "Enter" && !(e.target instanceof HTMLButtonElement))) && !e.repeat) {
         e.preventDefault();
         reply(true);
       } else if (e.key === "Escape") {
@@ -187,65 +187,84 @@ export function Confirm() {
     const seconds = remaining ?? Math.ceil(confirm.countdown_s);
     const total = Math.max(1, confirm.countdown_s);
     const ratio = Math.max(0, Math.min(1, seconds / total));
-    const radius = 14;
+    const radius = 9.5;
     const circ = 2 * Math.PI * radius;
     const offset = circ * (1 - ratio);
+    const shortAction = confirm.summary.length > 34 ? `${confirm.summary.slice(0, 33)}…` : confirm.summary;
 
     return (
-      <div className="w-full h-full flex flex-col items-center justify-center p-2 bg-transparent">
-        <div className="ff-approve" role="alertdialog" aria-labelledby="confirm-summary">
-          <div className="flex items-center gap-3">
-          {/* Countdown SVG ring */}
-          <div className="relative w-9 h-9 shrink-0 flex items-center justify-center">
-            <svg width="36" height="36" className="-rotate-90">
+      <div className="w-full h-full flex items-center justify-center p-1 bg-transparent select-none">
+        <div
+          role="alertdialog"
+          aria-labelledby="confirm-summary"
+          className="flex items-center gap-2.5 pl-2.5 pr-1.5 h-[44px] max-w-full rounded-full border shadow-xl"
+          style={{
+            background: "rgba(17, 18, 22, 0.94)",
+            borderColor: "rgba(255, 255, 255, 0.14)",
+            color: "#F8F8FA",
+            boxShadow: "0 10px 28px rgba(0, 0, 0, 0.42)",
+          }}
+        >
+          {/* Compact circular countdown ring (matches Skydive's inline confirm ring) */}
+          <div className="relative w-6 h-6 shrink-0 flex items-center justify-center">
+            <svg width="24" height="24" className="-rotate-90">
               <circle
-                cx="18"
-                cy="18"
+                cx="12"
+                cy="12"
                 r={radius}
                 fill="none"
-                stroke="var(--ff-hairline-strong)"
-                strokeWidth="2.5"
+                stroke="rgba(255,255,255,0.18)"
+                strokeWidth="2.2"
               />
               <circle
-                cx="18"
-                cy="18"
+                cx="12"
+                cy="12"
                 r={radius}
                 fill="none"
-                stroke="var(--ff-hold)"
-                strokeWidth="2.5"
+                stroke="#FF7246"
+                strokeWidth="2.2"
                 strokeDasharray={circ}
                 strokeDashoffset={offset}
                 strokeLinecap="round"
               />
             </svg>
-            <span className="absolute text-[11px] font-bold font-mono tabular-nums">
+            <span className="absolute text-[9.5px] font-semibold font-mono tabular-nums text-white/90">
               {seconds}
             </span>
           </div>
 
-            <div>
-              <h2>Review action</h2>
-              <p>Automatically cancelled in {seconds} seconds</p>
-            </div>
-          </div>
-          <div id="confirm-summary">{confirm.summary}</div>
-          <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={() => reply(false)}
-            className="px-3 h-[30px] rounded-full text-[12.5px] font-semibold cursor-pointer"
-            style={{ background: "var(--ff-surface-sunken)", color: "var(--ff-ink)" }}
-          >
-            Cancel
-          </button>
           <button
             type="button"
             onClick={() => reply(true)}
-            className="ff-canopy-btn text-white" disabled={seconds <= 0}
+            disabled={seconds <= 0}
+            className="flex items-center gap-1.5 min-w-0 text-left cursor-pointer hover:opacity-95 disabled:opacity-50"
+            title="Press Tab or click to approve"
           >
-            Approve
+            <kbd
+              className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold shrink-0"
+              style={{
+                background: "rgba(255, 114, 70, 0.22)",
+                border: "1px solid rgba(255, 114, 70, 0.45)",
+                color: "#FFB399",
+              }}
+            >
+              Tab
+            </kbd>
+            <span id="confirm-summary" className="text-[12.5px] font-medium truncate">
+              {shortAction}
+            </span>
           </button>
-          </div>
+
+          <button
+            type="button"
+            onClick={() => reply(false)}
+            className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 cursor-pointer hover:bg-white/10 transition-colors"
+            style={{ color: "rgba(255,255,255,0.68)" }}
+            title="Cancel (Esc)"
+            aria-label="Cancel action"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
     );

@@ -11,6 +11,7 @@ import {
   Lock,
   Minus,
   MoreHorizontal,
+  MousePointerClick,
   Plus,
   RefreshCw,
   Settings as SettingsIcon,
@@ -25,6 +26,7 @@ import {
   applyTheme,
   type AppSettings,
   type AudioDevices,
+  type CursorSpeed,
   type ProviderKeyStatus,
   type ProviderModel,
   type SessionSnapshot,
@@ -743,6 +745,44 @@ export function Settings() {
                 })}
               </div>
             </section>
+
+            <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between gap-4">
+              <span className="ff-setting-icon"><MousePointerClick size={18} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] font-medium">AI cursor speed</div>
+                <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
+                  Adjust how fast Flare&apos;s Ghost Cursor glides to each target.
+                </div>
+              </div>
+              <div
+                className="inline-flex items-center p-0.5 rounded-lg border shrink-0"
+                style={{ background: "var(--ff-surface-sunken)", borderColor: "var(--ff-hairline)" }}
+              >
+                {(
+                  [
+                    ["slow", "Slow"],
+                    ["default", "Default"],
+                    ["fast", "Fast"],
+                  ] as [CursorSpeed, string][]
+                ).map(([val, label]) => {
+                  const active = (settings.cursor_speed ?? "default") === val;
+                  return (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => save({ ...settings, cursor_speed: val }, `Cursor speed set to ${label}.`)}
+                      className="px-3 h-[28px] rounded-md text-[12px] font-medium cursor-pointer transition-colors"
+                      style={{
+                        background: active ? "var(--ff-canopy)" : "transparent",
+                        color: active ? "#FFFFFF" : "var(--ff-ink2)",
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between">
               <span className="ff-setting-icon"><Power size={18} /></span>

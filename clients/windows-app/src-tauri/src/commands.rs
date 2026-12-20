@@ -32,13 +32,16 @@ pub fn save_settings(
     ctrl: SharedCtrl<'_>,
     settings: AppSettings,
 ) -> Result<(), String> {
-    let hotkey_changed = {
+    let (hotkey_changed, cursor_speed) = {
         let mut c = ctrl.lock().unwrap();
         let changed = c.settings.live_hotkey != settings.live_hotkey
             || c.settings.ptt_hotkey != settings.ptt_hotkey;
+        let spd = settings.cursor_speed.clone();
         c.update_settings(settings)?;
-        changed
+        (changed, spd)
     };
+    #[cfg(windows)]
+    freefall_windows::win::set_cursor_speed(freefall_windows::win::cursor_speed_multiplier(&cursor_speed));
     if hotkey_changed {
         let latest = ctrl.lock().unwrap().settings.clone();
         let _ = hotkeys::register_shortcuts(&app, &latest);

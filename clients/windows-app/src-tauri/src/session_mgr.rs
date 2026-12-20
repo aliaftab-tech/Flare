@@ -29,6 +29,13 @@ struct AiCursorEvent {
     active: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SayOverlayEvent {
+    text: String,
+    x: Option<i32>,
+    y: Option<i32>,
+}
+
 use crate::audio::{MicCapture, SpeakerOutput};
 use crate::state::{
     AppSettings, CaptureMode, InkDrawDto, PendingConfirm, SessionSnapshot, TaskRecord,
@@ -325,16 +332,24 @@ fn run_loop(
     cfg.draw_enabled = true;
     cfg.owner_token = Some(owner_token.to_string());
 
+    let last_pointer_xy: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
     let mut client = Client::new(cfg, transport, backends);
     #[cfg(windows)]
     {
+        freefall_windows::win::set_cursor_speed(freefall_windows::win::cursor_speed_multiplier(
+            &settings.cursor_speed,
+        ));
         if let Some(m) = monitor {
             client.set_user_monitor(Box::new(move || m.drain()));
         }
         // Wire live 100 Hz Skydive-style Ghost Cursor observer to the transparent overlay.
         let app_ptr = app.clone();
+        let last_ptr_ref = last_pointer_xy.clone();
         let last_emit = Arc::new(Mutex::new((Instant::now() - Duration::from_secs(1), (0i32, 0i32), false)));
         freefall_windows::win::set_ai_pointer_observer(Some(Box::new(move |x, y, clicking| {
+            if let Ok(mut p) = last_ptr_ref.lock() {
+                *p = Some((x, y));
+            }
             let mut st = last_emit.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if !clicking && st.2 && now.duration_since(st.0) < Duration::from_millis(9) {
@@ -912,6 +927,16 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::Say(text) => {
+                        let (ox, oy) = ensure_overlay_visible(&app);
+                        let last_pt = last_pointer_xy.lock().ok().and_then(|g| *g);
+                        let _ = app.emit(
+                            "freefall:say",
+                            SayOverlayEvent {
+                                text: text.clone(),
+                                x: last_pt.map(|(px, _)| px - ox),
+                                y: last_pt.map(|(_, py)| py - oy),
+                            },
+                        );
                         let mut s = snapshot.lock().unwrap();
                         s.last_say = Some(text.clone());
                         if let Some(t) = s.current_task.as_mut() {
@@ -1004,26 +1029,48 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::ConfirmRequest(req) => {
+                        let last_pt = last_pointer_xy.lock().ok().and_then(|g| *g);
                         {
                             let mut s = snapshot.lock().unwrap();
                             append_step(&mut s, req.summary.clone(), "waiting", Some(format!("in {:.0} s", req.countdown_s)));
                             s.buddy_state = "paused".into();
-                            s.label = "Waiting for you".into();
+                            s.label = "Review action".into();
                             s.pending_confirm = Some(PendingConfirm {
                                 confirm_id: req.confirm_id,
                                 summary: req.summary,
                                 countdown_s: req.countdown_s,
+                                target_x: last_pt.map(|(px, _)| px),
+                                target_y: last_pt.map(|(_, py)| py),
                             });
                         }
                         if let Some(win) = app.get_webview_window("confirm") {
-                            let _ = win.set_size(tauri::LogicalSize::new(460.0, 290.0));
+                            // Skydive-style compact inline confirmation pill anchored right above the target button!
+                            let pill_w = 372.0;
+                            let pill_h = 62.0;
+                            let _ = win.set_size(tauri::LogicalSize::new(pill_w, pill_h));
                             if let Ok(Some(monitor)) = win.primary_monitor() {
                                 let scale = monitor.scale_factor();
                                 let m_pos = monitor.position();
                                 let m_size = monitor.size();
-                                let w_px = (460.0 * scale) as i32;
-                                let x = m_pos.x + (m_size.width as i32 - w_px) / 2;
-                                let y = m_pos.y + (112.0 * scale) as i32;
+                                let w_px = (pill_w * scale) as i32;
+                                let h_px = (pill_h * scale) as i32;
+                                let pad = (16.0 * scale) as i32;
+                                let (x, y) = if let Some((tx, ty)) = last_pt {
+                                    let raw_x = tx - w_px / 2;
+                                    let raw_y = ty - h_px - (18.0 * scale) as i32;
+                                    let clamped_x = raw_x.clamp(m_pos.x + pad, m_pos.x + m_size.width as i32 - w_px - pad);
+                                    let clamped_y = if raw_y < m_pos.y + pad {
+                                        (ty + (24.0 * scale) as i32).min(m_pos.y + m_size.height as i32 - h_px - pad)
+                                    } else {
+                                        raw_y.min(m_pos.y + m_size.height as i32 - h_px - pad)
+                                    };
+                                    (clamped_x, clamped_y)
+                                } else {
+                                    (
+                                        m_pos.x + (m_size.width as i32 - w_px) / 2,
+                                        m_pos.y + (108.0 * scale) as i32,
+                                    )
+                                };
                                 let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
                             }
                             let _ = win.show();
@@ -1072,12 +1119,17 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::PointerTarget { x, y, clicking } => {
+                        let ix = x.round() as i32;
+                        let iy = y.round() as i32;
+                        if let Ok(mut p) = last_pointer_xy.lock() {
+                            *p = Some((ix, iy));
+                        }
                         let (ox, oy) = ensure_overlay_visible(&app);
                         let _ = app.emit(
                             "freefall:cursor",
                             AiCursorEvent {
-                                x: x.round() as i32 - ox,
-                                y: y.round() as i32 - oy,
+                                x: ix - ox,
+                                y: iy - oy,
                                 clicking,
                                 active: true,
                             },

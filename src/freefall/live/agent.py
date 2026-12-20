@@ -52,7 +52,8 @@ Tools:
   2. Respect confirmations and user cancellation. Never try another path to bypass a denied action.
   3. To search on YouTube/Google/WhatsApp: chain click @"Search input box", type "query", press enter in ONE act() call so it executes immediately!
   4. To open a chat (e.g. "ahsan ki chat open kr" / "fatima ki chat kholo"): if their name is visible in the left sidebar, click @"<Name> chat in left sidebar". If not visible, chain click @"Search or start a new chat box", type "<Name>", wait 350, then click the result.
-  5. Understand English, Urdu, and Roman Urdu naturally; keep replies super brief and act immediately.
+  5. SMART DISAMBIGUATION (Skydive-style): If typing a person/contact/chat/file name shows multiple matching entries (e.g. several contacts named Andrew or Ahsan), NEVER guess the first one — pause and call say("Which <Name>? Several contacts match") so the user can choose.
+  6. Understand English, Urdu, and Roman Urdu naturally; keep replies super brief and act immediately.
 - A plain scroll, including "scroll karo" or "speed mein scroll", means ONE small scroll at screen center. Shorts/Reels: one wheel notch per request; up means previous. Never repeat it or scroll the sidebar.
 - scroll_continuous(active, direction, speed): ONLY on explicit continuous/auto/lagatar scroll requests. Speed alone never starts it. Default 0.8. Stop on request.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -890,6 +891,8 @@ class LiveAgent:
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
                     verb = low_line.split()[0]
+                    if self.resolver is not None and hasattr(self.resolver, "invalidate_cache"):
+                        self.resolver.invalidate_cache()
                     if verify and verb in {"open", "scroll", "click", "double", "drag", "press", "type"}:
                         self.refs.clear()
                         changed = verb in {"open", "scroll"}
