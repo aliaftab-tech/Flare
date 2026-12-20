@@ -1167,28 +1167,14 @@ class Session:
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
             command = " ".join(text.casefold().split()).rstrip(".!")
-            repeat = user and command in instant.REPEAT_COMMANDS
-            if repeat and not self.previous_simple:
-                raise ValueError("No recent simple action to repeat")
-            direct = self.previous_simple if repeat else instant.web_search(text) if user else None
+            direct = None
             if user and command in {"wapas jao", "wapis jao"} and instant.is_browser(app):
                 direct = instant.match("go back", platform=self.platform, app=app)
-            intent = direct or instant.feed_step(text, self.video_feed) or instant.match(
+            intent = direct or instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
-                searching = intent.kind == "open" and intent.text.startswith(instant.SEARCH_URL)
-                if user and not searching:
-                    self.last_search = None
-                if searching and not repeat and not self.claim_search(intent.text):
-                    await self.label("Listening")
-                    return None
-                if user:
-                    self.previous_simple = intent if intent.kind == "scroll" or searching else None
                 return self.start_instant(text, intent, mode, decider, user=user)
-            if user:
-                self.last_search = None
-                self.previous_simple = None
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
@@ -1473,20 +1459,17 @@ class Session:
                 await b.raw(lines)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
-                if intent.kind == "open":
-                    self.video_feed = ran and intent.text in instant.VIDEO_FEEDS.values()
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
                 # ignores the event): it is done only when the screen shows it.
                 moved = True
-                searching = intent.kind == "open" and intent.text.startswith(instant.SEARCH_URL)
-                if ran and (searching or intent.kind in ("scroll", "repeat")) and not b.cfg.dry_run:
+                if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
                     moved = await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
-                why = "Search sent once, but no screen change was confirmed." if searching else self.SCROLL_NOT_SEEN[status]
+                why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:

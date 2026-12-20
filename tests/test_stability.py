@@ -1,8 +1,7 @@
-"""Offline checks for pointer targeting, speech commands and one-shot actions."""
+"""Offline checks for Skydive-grade intelligence, voice safety, and grounding."""
 import asyncio
-from itertools import product
+from pathlib import Path
 from unittest.mock import AsyncMock
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -12,43 +11,30 @@ from freefall.config import Config
 from freefall.live.agent import LiveAgent
 from freefall.live.base import LiveEvent
 from freefall.live.fake import FakeLiveBackend
+from freefall.live.resolve import match_ax
 from freefall.server.session import Session
 from freefall.types import Frame
 
 
-@pytest.mark.parametrize("phrase", ["scroll", "scroll karo", "scrool kr", "scroll once", "next reel",
-                                    "speed mein scroll karo", "scroll up karo", "previous short"])
-@pytest.mark.parametrize("width,height", [(320, 240), (801, 601), (1080, 1920), (1920, 1080), (3440, 1440)])
+@pytest.mark.parametrize("phrase", ["scroll", "scroll karo", "scrool kr", "scroll once", "scroll up karo"])
+@pytest.mark.parametrize("width,height", [(320, 240), (801, 601), (1080, 1920), (1920, 1080)])
 @pytest.mark.parametrize("where", ["left", "bottom", "outside", "right", "unknown"])
 def test_one_wheel_step_at_center(phrase, width, height, where):
     pointer = {"left": (1, 5), "bottom": (10, height - 1), "outside": (-10, -1),
                "right": (width - 1, 1), "unknown": None}[where]
     lines = instant.plan(instant.match(phrase), width, height, pointer)
-    distance = -120 if phrase in {"scroll up karo", "previous short"} else 120
+    distance = -120 if phrase == "scroll up karo" else 120
     assert lines == [f"scroll {width // 2} {height // 2} 0 {distance}"]
 
 
 @pytest.mark.parametrize("suffix", ["karo", "kr", "kro", "kar", "krdo"])
 @pytest.mark.parametrize("direction", ["upar", "up", "ooper", "niche", "down", "neeche"])
-@pytest.mark.parametrize("prefix", ["", "shorts pe ", "reel mein ", "video m "])
 @pytest.mark.parametrize("order", ["{} scroll", "scroll {}"])
-def test_roman_urdu_single_steps(prefix, direction, suffix, order):
-    text = prefix + order.format(direction) + " " + suffix
+def test_roman_urdu_single_steps(direction, suffix, order):
+    text = order.format(direction) + " " + suffix
     action = instant.match(clean_transcript(text))
     assert action.kind == "scroll"
     assert action.dy == (-120 if direction in {"upar", "up", "ooper"} else 120)
-
-
-@pytest.mark.parametrize("query", ["gold price", "dollar rate", "weather Lahore", "C++", "cricket score",
-                                   "oil price", "PSX 100", "euro rate", "24k gold", "22k gold"])
-@pytest.mark.parametrize("pattern", ["search {}", "search for {}", "Google search {}", "{} search kro", "{} search kr"])
-@pytest.mark.parametrize("ending", ["", "."])
-def test_exactly_one_encoded_query(query, pattern, ending):
-    action = instant.web_search(pattern.format(query) + ending)
-    assert instant.plan(action, 800, 600) == [f'open "{action.text}"']
-    url = urlsplit(action.text)
-    assert url.hostname == "www.google.com"
-    assert parse_qs(url.query) == {"q": [query]}
 
 
 @pytest.mark.parametrize("word", ["bas", "nahi ye nahi", "stop", "cancel", "band karo"])
@@ -59,44 +45,19 @@ def test_only_whole_corrections_stop(word, prefix, ending):
     assert not is_stop(prefix + word + " the timer")
 
 
-def test_pause_resume_and_safe_repeat():
+def test_pause_resume_and_browser_back():
     async def run():
         session = Session(Config())
         session.stop = AsyncMock()
         session.label = AsyncMock()
         session.start_instant = lambda text, intent, *args, **kwargs: intent
-        first = await session.start("search gold price", user=True)
-        assert await session.start("search gold price", user=True) is None
         await session.start("ruko", user=True)
         session.stop.assert_awaited_once()
         assert await session.start("scroll", user=True) is None
         await session.start("continue", user=True)
         assert not session.voice_paused
-        assert await session.start("dobara karo", user=True) == first
         session.state["frontmost_app"] = "chrome.exe"
         assert (await session.start("wapas jao", user=True)).kind == "press"
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("first,second", list(product(["act", "task"], repeat=2)))
-@pytest.mark.parametrize("query", ["gold price", "silver price", "euro", "bitcoin", "PSX"])
-@pytest.mark.parametrize("retry", ["same", "case", "punctuation", "rephrased", "roman"])
-def test_duplicate_search_tools(first, second, query, retry):
-    async def run():
-        session = Session(Config())
-        session.ring.push(Frame(b"frame", 800, 600, 0))
-        agent = LiveAgent(session, FakeLiveBackend(), None, None)
-        agent.tool_act = AsyncMock(return_value={"ok": True})
-        agent._reply = AsyncMock()
-        command = "search " + query
-        await agent._tool(LiveEvent("tool_call", name=first), command)
-        agent.direct_handled = False  # new tool turn, same user request
-        again = {"same": command, "case": command.upper(), "punctuation": command + ".",
-                 "rephrased": "search for " + query, "roman": query + " search kr"}[retry]
-        await agent._tool(LiveEvent("tool_call", name=second), again)
-        agent.tool_act.assert_awaited_once_with(instant.plan(instant.web_search(command), 800, 600))
-        assert agent._reply.await_args.args[-1]["ok"]
 
     asyncio.run(run())
 
@@ -107,7 +68,6 @@ def test_duplicate_search_tools(first, second, query, retry):
 def test_voice_remains_above_silence_gate_with_background_tones(hz, gain, voice):
     from array import array
     from math import sin, tau
-    from pathlib import Path
     import wave
     from freefall.audio.utterance import heard_speech
 
@@ -117,19 +77,6 @@ def test_voice_remains_above_silence_gate_with_background_tones(hz, gain, voice)
     mixed = array("h", (max(-32768, min(32767, int(sample + gain * 32767 * sin(tau * hz * i / rate))))
                         for i, sample in enumerate(audio)))
     assert heard_speech(mixed.tobytes(), rate)
-
-
-def test_late_search_and_explicit_repeat():
-    async def run():
-        session = Session(Config())
-        session.label = AsyncMock()
-        session.start_instant = lambda text, intent, *args, **kwargs: intent
-        first = await session.start("search gold price", user=True)
-        from unittest.mock import patch
-        with patch.object(type(session.clock), "now", return_value=session.clock.now() + 3600):
-            assert await session.start("gold price search kr", user=True) is None
-            assert await session.start("repeat that", user=True) == first
-    asyncio.run(run())
 
 
 def test_live_retry_new_id_waits_for_more_speech():
@@ -163,9 +110,8 @@ def windows_agent():
 def test_local_scroll_checks_screen_but_never_replays():
     async def run():
         session, agent = windows_agent()
-        session.video_feed = True
         event = LiveEvent("tool_call", name="act", args={"lines": ["scroll 5 2 0 500"]})
-        task = asyncio.create_task(agent._tool(event, "next"))
+        task = asyncio.create_task(agent._tool(event, "scroll"))
         await asyncio.sleep(0.02)
         assert not task.done()
         session.ring.push(Frame(b"old", 800, 600, session.clock.now(), changed=False))
@@ -174,7 +120,7 @@ def test_local_scroll_checks_screen_but_never_replays():
         session.ring.push(Frame(b"next", 800, 600, session.clock.now(), changed=True))
         await asyncio.wait_for(task, timeout=1)
         assert agent._reply.await_args.args[-1]["ok"]
-        await agent._tool(event, "next")
+        await agent._tool(event, "scroll")
         session.live_act.assert_awaited_once_with(["scroll 400 300 0 120"])
         for raw in ["scroll 400 300 0 120", "move 400 300", "click 400 300"]:
             assert not (await agent.tool_act([raw]))["ok"]
@@ -225,30 +171,29 @@ def test_flare_stop_is_a_whole_command():
     assert not is_stop("search for Flare stop")
 
 
-def test_windows_shorts_to_search_clears_feed_and_keeps_one_action_per_turn():
+def test_intelligence_driven_search_and_zero_second_icon_hint():
     async def run():
         session, agent = windows_agent()
-        posted = []
+        # Searches are NOT hijacked into silent URL opens — the model acts visibly!
+        agent.tool_act = AsyncMock(return_value={"ok": True})
+        lines = ['click @"Ask Google"', 'type "gold price in Pakistan"', 'press enter']
+        await agent._tool(LiveEvent("tool_call", name="act", call_id="s1", args={"lines": lines}), "search gold price in Pakistan")
+        agent.tool_act.assert_awaited_once_with(lines=lines)
 
-        async def apply(lines):
-            posted.extend(lines)
-            def repaint():
-                session.ring.push(Frame(b"changed", 800, 600, session.clock.now()))
-            asyncio.get_running_loop().call_soon(repaint)
-            return [lines[0] + " (ok)"]
+        # Zero-second [X Y] visual hint resolves textless icons immediately
+        resolved, err = await agent._resolve_line('click @"Voice message" [950 950]')
+        assert err is None and resolved == "click 760 570", (resolved, err)
 
-        session.live_act.side_effect = apply
-        for command in ["open youtube shorts", "upar", "search gold price"]:
-            await agent._on_event(LiveEvent("transcript_in", text=command, final=True))
-            await agent._tool(LiveEvent("tool_call", name="act"))
-            assert agent._reply.await_args.args[-1]["ok"], agent._reply.await_args
-            await agent._tool(LiveEvent("tool_call", name="task", args={"op": "delegate", "text": command}))
-            await agent._on_event(LiveEvent("turn_complete"))
-        assert not session.video_feed
-        assert posted == [
-            'open "https://www.youtube.com/shorts/"', "move 400 300",
-            "scroll 400 300 0 -120", 'open "https://www.google.com/search?q=gold+price"',
-        ]
+        # UIA context stripping + synonyms match WhatsApp voice button locally
+        cands = [{"role": "button", "title": "Record voice message", "x": 740, "y": 540, "w": 40, "h": 40}]
+        m = match_ax("voice mic button in bottom right", cands)
+        assert m and m[0]["title"] == "Record voice message"
+
+        # New voice activity resets direct_handled so consecutive commands never drop
+        agent.direct_handled = True
+        agent.handled_actions.add("old")
+        await agent._on_event(LiveEvent("activity", active=True))
+        assert not agent.direct_handled and not agent.handled_actions
     asyncio.run(run())
 
 

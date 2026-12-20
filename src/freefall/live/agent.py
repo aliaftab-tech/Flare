@@ -48,19 +48,16 @@ Tools:
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   @"target" is the SHORT exact visible label of an element ("Bilal", "Search", "Compose", "Send", "Voice message") — keep it concise (1-3 words) so local OS UIA/OCR locates it in ~80ms!
   For textless icons (like WhatsApp's bottom-right Voice Microphone icon, Attachment icon, Play/Pause icon, or thumbnails), append your estimated `0-1000` grid coordinates right after the target in brackets: `click @"Voice message" [970 950]` (X=0..1000 left-to-right, Y=0..1000 top-to-bottom). Flare tries local UIA/OCR first, and if the icon has no text, uses your `[X Y]` instantly with ZERO extra delay! Never write raw pixel coordinates without `@"target"`.
-  CRITICAL OS REASONING RULES (SKYDIVE MOUSE-FIRST EXPERIENCE):
-  1. LOOK AT THE CURRENT SCREEN FIRST! Understand which app is currently focused and visible. If the requested app (WhatsApp, Chrome, YouTube, VS Code, etc.) is ALREADY visible on screen, NEVER call open "..." again — act directly inside it with the cursor! NEVER open web.whatsapp.com when the user says WhatsApp — always use open "WhatsApp" for the native desktop app.
-  2. MOUSE-FIRST VISIBLE ACTIONS (LIKE SKYDIVE): When a browser or app with a search box is ALREADY open on screen and the user asks to search something (e.g. "search gold price in Pakistan"), NEVER silently launch a new URL with `open "https://..."` behind their back! Instead, visibly move the cursor and type in ONE chained `act()` call: e.g. `["click @\"Ask Google\"", "type \"gold price in Pakistan\"", "press enter"]` (or `["press ctrl+l", "type \"gold price in Pakistan\"", "press enter"]`). Only use `open "AppName"` when opening an app that is NOT visible on screen!
-  3. USE INSTANT OS SHORTCUTS FOR WINDOW & TAB CONTROLS (10ms instead of clicking tiny icons!):
-     - New browser tab: `press ctrl+t`
-     - Close active browser tab: `press ctrl+w`
-     - Minimize active window: `press cmd+down` (Windows+Down — NEVER minimize Flare Settings unless asked!)
-     - Close active window / "close it" / "close <App>": NEVER stop or pause yourself — that is a command to close that window! Use `press alt+f4` when that app is focused (or `open "<AppName>"` then `press alt+f4` if not focused).
-  4. CHAIN OBVIOUS STEPS IN ONE `act()` CALL for Skydive-like speed: e.g. to search on YouTube/Google/WhatsApp, send `["click @\"Search\"", "type \"query\"", "press enter"]` together in ONE call instead of 3 slow turns!
-  5. Respect confirmations and user cancellation. Never try another path to bypass a denied action.
-  6. To open a chat (e.g. "bilal ki chat open kr" / "open Bilal chat"): if their name is visible in the left sidebar, use `click @"Bilal"` (just the name — local OCR finds it in ~80ms!). If not visible, chain `click @"Search"`, `type "<Name>"`, `wait 300`, then click the result.
-  7. SMART DISAMBIGUATION (Skydive-style): If typing a person/contact/chat/file name shows multiple matching entries (e.g. several contacts named Andrew or Ahsan), NEVER guess the first one — pause and call say("Which <Name>? Several contacts match") so the user can choose.
-  8. Understand English, Urdu, and Roman Urdu naturally; think like a sharp human co-pilot, keep replies super brief, and act immediately.
+  CORE INTELLIGENCE PRINCIPLES (SKYDIVE-GRADE AUTONOMOUS CO-PILOT):
+  1. VISUAL-FIRST REASONING: Always inspect the live screen before acting. Understand which app, tab, chat, or page is currently active. If the requested app/site (WhatsApp, Chrome, YouTube, Gmail, VS Code, etc.) is ALREADY visible, act directly inside it — NEVER re-open it! For WhatsApp, always use native desktop `open "WhatsApp"`, never web.whatsapp.com.
+  2. MOUSE-FIRST VISIBLE EXECUTION: Never silently spawn background search URLs behind the user's back when a browser or app is visible. Visibly move the cursor to the search box, chat, button, or input field, click it, type, and press Enter in ONE clean chained `act()` call (e.g. `["click @\"Ask Google\"", "type \"gold price in Pakistan\"", "press enter"]`).
+  3. FAST OS SHORTCUTS FOR WINDOW & TAB MANAGEMENT:
+     - New tab: `press ctrl+t` | Close active tab: `press ctrl+w`
+     - Minimize active window: `press cmd+down` (never minimize Flare Settings unless asked)
+     - Close active window / "close <App>": NEVER stop or pause yourself — focus the app if needed and use `press alt+f4`.
+  4. SMART CHAINING & ADAPTIVE RECOVERY: Chain obvious deterministic steps in ONE `act()` call (`click` → `type` → `press enter`). After navigation or opening a dialog, read the updated screen before continuing. If a target isn't visible yet, scroll or search intelligently to find it rather than repeating a failed click.
+  5. RESPECT SAFETY & DISAMBIGUATION: Respect confirmations and user cancellation. If a contact/file/item name has multiple visible matches, pause and call `say("Which <Name>?")` instead of guessing.
+  6. NATURAL MULTILINGUAL UNDERSTANDING: Understand English, Urdu, and Roman Urdu effortlessly at full intelligence level (e.g. YouTube Shorts, Reels, WhatsApp voice messages, Gmail compose/send, multi-step tasks) — act silently, accurately, and immediately.
 - A plain scroll, including "scroll karo" or "speed mein scroll", means ONE small scroll at screen center. Shorts/Reels: one wheel notch per request; up means previous. Never repeat it or scroll the sidebar.
 - scroll_continuous(active, direction, speed): ONLY on explicit continuous/auto/lagatar scroll requests. Speed alone never starts it. Default 0.8. Stop on request.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -549,8 +546,7 @@ class LiveAgent:
                 # waiting 1.5s for the cloud model's tool_call roundtrip!
                 req = instant.match(self.user_text, platform=getattr(s, "platform", None))
                 fast_keys = {("control", "t"), ("control", "w"), ("cmd", "down"), ("cmd", "up")}
-                is_video_feed = req is not None and req.kind == "open" and req.text in instant.VIDEO_FEEDS.values()
-                if req and not is_video_feed and (
+                if req and (
                     req.kind in {"open", "scroll_continuous"}
                     or (req.kind == "press" and req.keys in fast_keys)
                 ):
@@ -655,36 +651,13 @@ class LiveAgent:
         try:
             spoken = self.user_text if transcript is None else transcript
             words = " ".join(spoken.casefold().split()).rstrip(".!")
-            repeat = words in instant.REPEAT_COMMANDS
-            previous = getattr(self.s, "previous_simple", None) if repeat else None
-            search = previous if previous and previous.kind == "open" else instant.web_search(spoken)
-            request = previous or search or instant.feed_step(spoken, getattr(self.s, "video_feed", False)) or instant.match(spoken)
-            feed = request and request.kind == "open" and request.text in instant.VIDEO_FEEDS.values()
-            # Skydive Mouse-First rule: if the live model explicitly chose to act
-            # visibly with mouse/keyboard (`click` / `type` / `press`) for a search
-            # inside the currently open app/browser, NEVER hijack it into a silent
-            # background `open "https://www.google.com/search?q=..."` URL launch!
-            raw_act_lines = ev.args.get("lines") if ev.name == "act" and isinstance(ev.args, dict) else None
-            if isinstance(raw_act_lines, str):
-                raw_act_lines = [l.strip() for l in raw_act_lines.splitlines() if l.strip()]
-            model_mouse_search = bool(
-                search
-                and not repeat
-                and ev.name == "act"
-                and isinstance(raw_act_lines, list)
-                and any(
-                    isinstance(l, str) and l.strip().lower().startswith(("click ", "double ", "type "))
-                    for l in raw_act_lines
-                )
-            )
+            request = instant.match(spoken, platform=getattr(self.s, "platform", None))
             if (ev.name == "task" and ev.args.get("op") in {"stop", "status"}) or (
                 ev.name == "scroll_continuous" and ev.args.get("active") is False
             ):
                 result = await handler(**ev.args)
             elif is_stop(spoken) or words in {"continue", "resume", "continue karo", "ruko", "pause", "pause karo"}:
                 result = {"ok": True, "note": "Local voice control. Do not take any action."}
-            elif repeat and not previous:
-                result = {"ok": False, "error": "No simple action to repeat"}
             elif getattr(self.s, "voice_paused", False):
                 result = {"ok": False, "error": "Paused by user"}
             elif self.direct_handled and ev.name in {"act", "task", "scroll_continuous"}:
@@ -692,38 +665,19 @@ class LiveAgent:
             elif (
                 ev.name in {"act", "scroll_continuous", "task"}
                 and request
-                and not model_mouse_search
-                and (search or feed or request.kind in {"scroll", "scroll_continuous", "press"})
+                and request.kind in {"scroll", "scroll_continuous"}
             ):
-                if search and not repeat and not self.s.claim_search(search.text):
-                    self.direct_handled = True
-                    result = {"ok": True, "note": "Already handled this request. Do not repeat."}
+                self.direct_handled = True
+                if request.kind == "scroll_continuous":
+                    result = await self.tool_scroll_continuous(request.text != "stop", request.text, request.scale)
                 else:
-                    self.direct_handled = True
-                    if not search:
-                        self.s.last_search = None
-                    if request.kind == "scroll_continuous":
-                        result = await self.tool_scroll_continuous(request.text != "stop", request.text, request.scale)
+                    await self.s.stop_auto_scroll()
+                    frame = self.s.ring.newest()
+                    if frame is None:
+                        result = {"ok": False, "error": "No screen frame"}
                     else:
-                        await self.s.stop_auto_scroll()
-                        frame = self.s.ring.newest()
-                        if frame is None and request.kind != "press":
-                            result = {"ok": False, "error": "No screen frame"}
-                        else:
-                            fw = frame.width if frame is not None else 1
-                            fh = frame.height if frame is not None else 1
-                            lines = instant.plan(request, fw, fh)
-                            if feed and self.s.mode != "drive":
-                                lines = lines[:1]
-                            if request.kind == "scroll" or feed:
-                                # Only local intent planning may supply the exact frame centre.
-                                result = await self._run_act(lines, local_center=True)
-                            else:
-                                result = await self.tool_act(lines)
-                            if result.get("ok") or result.get("unconfirmed"):
-                                self.s.previous_simple = request if search or request.kind == "scroll" else None
-                            if request.kind == "open" and result.get("ok"):
-                                self.s.video_feed = bool(feed)
+                        lines = instant.plan(request, frame.width, frame.height)
+                        result = await self._run_act(lines, local_center=True)
             elif ev.name == "scroll_continuous" and ev.args.get("active") is not False:
                 result = {"ok": False, "error": "Explicit continuous scroll request required."}
             elif ev.name in {"act", "task"}:
@@ -739,8 +693,6 @@ class LiveAgent:
                     result = {"ok": True, "note": "Duplicate suppressed. Wait for user input."}
                 else:
                     self.handled_actions.add(key)
-                    if ev.name == "act" and spoken.strip():
-                        self.s.previous_simple = None
                     result = await handler(**ev.args)
                     if result.get("error") == QUEUED_AFTER_DENY:
                         self.handled_actions.discard(key)

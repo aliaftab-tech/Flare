@@ -64,14 +64,7 @@ _NON_APP_OPEN = re.compile(
     re.I,
 )
 # Fast website shortcuts ("open youtube", "gmail kholo", "chatgpt open kr")
-VIDEO_FEEDS = {
-    "shorts": "https://www.youtube.com/shorts/",
-    "youtube shorts": "https://www.youtube.com/shorts/",
-    "reels": "https://www.instagram.com/reels/",
-    "instagram reels": "https://www.instagram.com/reels/",
-}
 _KNOWN_SITES: dict[str, str] = {
-    **VIDEO_FEEDS,
     "youtube": "https://www.youtube.com",
     "google": "https://www.google.com",
     "gmail": "https://mail.google.com",
@@ -373,20 +366,12 @@ def match(
 
     # Unqualified wheel commands should not inherit a sidebar's pointer.
     step = re.fullmatch(
-        r"(?:(?:shorts?|reels?|video) (?:m|mein|pe|par) )?"
         r"(?:(up|down|upar|ooper|neeche|niche) )?scro+l+(?: (up|down|upar|ooper|neeche|niche))?"
         r"(?: (?:kr|kro|kar|karo|kardo|krdo|kar do|kr do|once))?", low
     )
     if step and not (step[1] and step[2]) and low not in {"scroll up", "scroll down"}:
         sign = -1 if (step[1] or step[2]) in {"up", "upar", "ooper"} else 1
         return Intent("scroll", text="center", dy=sign * NOTCH_PX)
-    if re.fullmatch(
-        r"(?:(?:\d+(?:\.\d+)? (?:ki )?)?speed (?:m|me|mein|se) scroll|"
-        r"scroll (?:\d+(?:\.\d+)? (?:ki )?)?speed(?: (?:m|me|mein|se))?)(?: (?:kr|kro|kar|karo))?", low
-    ):
-        return Intent("scroll", text="center", dy=NOTCH_PX)
-    if re.fullmatch(r"(next|previous|prev|agli|agla|pichli|pichla) (?:shorts?|reels?)", low):
-        return Intent("scroll", text="center", dy=NOTCH_PX if low.startswith(("next", "ag")) else -NOTCH_PX)
 
     open_target: str | None = None
     if verb == "open" and rest:
@@ -561,39 +546,6 @@ def _scaled(v: int, k: float) -> int:
     return int(math.copysign(max(40, round(abs(v) * k)), v))
 
 
-REPEAT_COMMANDS = frozenset({
-    "dobara", "dobara karo", "dobara kr", "phir se karo", "phir se",
-    "repeat", "repeat that", "do it again",
-})
-SEARCH_URL = "https://www.google.com/search?q="
-
-
-def web_search(text: str) -> Intent | None:
-    """Direct, explicit, single web queries. Leave multi-action instructions to the planner."""
-    phrase = " ".join(text.split()).rstrip(".!")
-    match = re.fullmatch(r"(?:please )?(?:google )?search (?:for )?([\w][\w .+-]{0,139})", phrase, re.I)
-    if not match:
-        match = re.fullmatch(r"([\w][\w .+-]{0,139}) search (?:kr|kro|karo|kar do|kr do)", phrase, re.I)
-    if not match:
-        return None
-    query = match[1].strip()
-    if re.search(r"\b(?:then|and then|phir|aur|my|inbox|files|emails|password|token|youtube|gmail)\b", query, re.I):
-        return None
-    return Intent("open", text=SEARCH_URL + quote_plus(query))
-
-
-def feed_step(text: str, in_feed: bool) -> Intent | None:
-    """Single wheel detent, independent of any voice pointer over the sidebar."""
-    if not in_feed:
-        return None
-    words = text.lower().strip().rstrip(".!")
-    if words in {"up", "upar", "ooper", "scroll up", "upar karo", "upar kr"}:
-        return Intent("scroll", text="center", dy=-NOTCH_PX)
-    if words in {"down", "neeche", "niche", "scroll down", "next"}:
-        return Intent("scroll", text="center", dy=NOTCH_PX)
-    return None
-
-
 def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | None = None) -> list[str]:
     """Command lines for `intent` on a frame of `width` x `height` pixels.
 
@@ -626,10 +578,7 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
             raise InstantError(error)
         if len(intent.text) > MAX_LINK_CHARS:
             raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
-        lines = ["open " + quote(intent.text)]
-        if intent.text in VIDEO_FEEDS.values():
-            lines.append(f"move {width // 2} {height // 2}")
-        return lines
+        return ["open " + quote(intent.text)]
     if k == "click":
         if pointer is None:
             raise InstantError(
