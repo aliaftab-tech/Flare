@@ -846,7 +846,7 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 verify = getattr(self.s, "platform", None) == "windows" and self.s.mode == "drive"
-                if self.s.mode == "guide":
+                if getattr(self.s, "mode", None) == "guide":
                     msg = "Guide mode is active — switch to Drive to click or open apps."
                     await self.s.emit("computer.label.updated", label="Guide mode", detail="Switch to Drive")
                     await self.s.emit("say", text=msg)
