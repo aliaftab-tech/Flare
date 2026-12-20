@@ -1,0 +1,29 @@
+name: Flare stability
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'flare-stability-*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python -m pip install -e ".[dev]"
+      - name: Verify voice and search commands
+        run: python -m pytest tests/test_stability.py tests/test_desktop_update.py tests/test_live_act_limit.py
+      - name: Check hands-free audio timing
+        run: cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core --lib microphone::tests
+      - name: Exercise the actual Windows fixture and cursor
+        shell: pwsh
+        run: |
+          $env:FREEFALL_WINDOWS_E2E = "1"
+          $env:FREEFALL_PYTHON = (Get-Command python).Source
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- --test-threads=1

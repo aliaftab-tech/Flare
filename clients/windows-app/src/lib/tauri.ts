@@ -143,8 +143,19 @@ export interface AudioDevices {
   outputs: AudioDevice[];
 }
 
+let selectedTheme: ThemeMode = "dark";
+window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
+  if (selectedTheme === "system") applyTheme("system");
+});
+window.addEventListener("storage", (event) => {
+  if (event.key === "flare-theme" && ["system", "light", "dark"].includes(event.newValue ?? "")) {
+    applyTheme(event.newValue as ThemeMode);
+  }
+});
+
 export function applyTheme(theme: ThemeMode | undefined) {
   const mode = theme ?? "dark";
+  selectedTheme = mode;
   const effective =
     mode === "system"
       ? window.matchMedia("(prefers-color-scheme: light)").matches
@@ -172,7 +183,7 @@ export const MODE_INFO: Record<AppMode, { title: string; note: string }> = {
   },
   drive: {
     title: "Drive",
-    note: "Uses your real mouse and keyboard. Move to take over.",
+    note: "Controls apps. Move your mouse to take over.",
   },
   guide: {
     title: "Guide",

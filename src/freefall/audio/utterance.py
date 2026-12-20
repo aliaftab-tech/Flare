@@ -60,6 +60,11 @@ _STOP_WORDS = {
     "stop",
     "stop it",
     "stop now",
+    "bas",
+    "bass",
+    "nahi ye nahi",
+    "nahi yeh nahi",
+    "band karo",
     "stop that",
     "stop stop",
     "cancel",
@@ -127,7 +132,7 @@ _STOP_WORDS = {
     "отмена",
 }
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
-_POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك"
+_POLITE = r"hey|ok|okay|please|flare|freefall|s'il te plait|por favor|bitte|من فضلك"
 _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 

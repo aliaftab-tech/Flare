@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use freefall_client_core::microphone::{Speech, SpeechGate};
 use freefall_client_core::privacy::CaptureScope;
 use freefall_client_core::protocol::{InkShape, Mode};
 use freefall_client_core::safety::ConfirmPolicy;
@@ -98,8 +99,6 @@ pub fn spawn_session(
                 rx,
                 tx_audio,
             );
-            #[cfg(windows)]
-            freefall_windows::win::set_ai_pointer_observer(None);
             let _ = app.emit(
                 "freefall:cursor",
                 AiCursorEvent {
@@ -384,11 +383,8 @@ fn run_loop(
     let mut _mic: Option<MicCapture> = None;
     let mut live_on = false;
     let mut hands_free_on = false;
-    let mut vad_speaking = false;
-    let mut noise_floor = 0.02_f32;
-    let mut above_since: Option<Instant> = None;
-    let mut vad_speech_started: Option<Instant> = None;
-    let mut vad_last_voice: Option<Instant> = None;
+    let mut speech_gate = SpeechGate::default();
+    let mut burst_until = Instant::now();
     let mut vad_preroll: VecDeque<Vec<u8>> = VecDeque::with_capacity(16);
     let mut task_active = false;
     // Snappy 220 ms screen refresh while an acting task runs so `_settle()` wakes up
@@ -400,52 +396,18 @@ fn run_loop(
     // fractional accumulator, last tick instant, baseline user_input_count for instant stop).
     let mut continuous_scroll: Option<(i8, f64, f64, Instant, u64)> = None;
 
-    // Pre-warm the transparent click-through AI cursor overlay & wire 90 Hz live
-    // Win32 pointer glide events so the Flare flame mascot visibly flies across
-    // the screen right along with the real cursor on every click/scroll!
     ensure_overlay_visible(&app);
-    #[cfg(windows)]
-    {
-        let app_ptr = app.clone();
-        freefall_windows::win::set_ai_pointer_observer(Some(Box::new(move |x, y, clicking| {
-            let _ = app_ptr.emit(
-                "freefall:cursor",
-                AiCursorEvent {
-                    x,
-                    y,
-                    clicking,
-                    active: true,
-                },
-            );
-        })));
-    }
+    let _ = app.emit("freefall:cursor-home", ());
 
     let _ = client.capture_once();
     let mut last_frame = Instant::now();
-    let mut cursor_tick = Instant::now();
-    let mut last_cursor = None;
-
     loop {
         let _ = client.poll_user();
-        // Seed the overlay even before the first AI click, then follow manual movement.
-        if !client.stopped() && cursor_tick.elapsed() >= Duration::from_millis(40) {
-            cursor_tick = Instant::now();
-            if let Ok(pos) = app.cursor_position() {
-                let point = (pos.x.round() as i32, pos.y.round() as i32);
-                if last_cursor != Some(point) {
-                    last_cursor = Some(point);
-                    let _ = app.emit("freefall:cursor", AiCursorEvent {
-                        x: point.0, y: point.1, active: true, clicking: false,
-                    });
-                }
-            }
-        }
-
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 SessionCmd::StartLive { provider, speak } => {
                     hands_free_on = false;
-                    vad_speaking = false;
+                    speech_gate = SpeechGate::default();
                     vad_preroll.clear();
                     live_on = true;
                     let tx_in = tx_audio.clone();
@@ -487,11 +449,7 @@ fn run_loop(
                     // realtime quota dependency!
                     live_on = true;
                     hands_free_on = true;
-                    noise_floor = 0.02;
-                    above_since = None;
-                    vad_speaking = false;
-                    vad_speech_started = None;
-                    vad_last_voice = None;
+                    speech_gate = SpeechGate::default();
                     vad_preroll.clear();
                     let tx_in = tx_audio.clone();
                     let app_lv = app.clone();
@@ -532,7 +490,7 @@ fn run_loop(
                     let was_hands_free = hands_free_on;
                     live_on = false;
                     hands_free_on = false;
-                    vad_speaking = false;
+                    speech_gate = SpeechGate::default();
                     vad_preroll.clear();
                     _mic = None;
                     if let Some(sp) = &speaker {
@@ -604,24 +562,17 @@ fn run_loop(
                     if !hands_free_on {
                         continue;
                     }
-                    // Adapt to steady playback in the room; freeze the estimate during speech.
-                    let start_level = (noise_floor * 1.65 + 0.012).clamp(0.06, 0.65);
-                    let keep_level = (noise_floor * 1.25 + 0.008).clamp(0.04, 0.52);
-                    let now = Instant::now();
-                    if !vad_speaking {
-                        if vad_preroll.len() >= 12 {
-                            vad_preroll.pop_front();
-                        }
+                    let state = speech_gate.push(level, pcm.len() / 2);
+                    if matches!(state, Speech::Waiting | Speech::Start) {
                         vad_preroll.push_back(pcm);
-                        if level < start_level {
-                            above_since = None;
-                            noise_floor += (level - noise_floor) * 0.05;
-                        } else if above_since.get_or_insert(now).elapsed() >= Duration::from_millis(50) {
-                            above_since = None;
-                            vad_speaking = true;
-                            vad_speech_started = Some(now);
-                            vad_last_voice = Some(now);
-                            while let Some(pre) = vad_preroll.pop_front() {
+                        // Keep 200 ms of audio regardless of WASAPI buffer size.
+                        let mut bytes: usize = vad_preroll.iter().map(Vec::len).sum();
+                        while bytes > 9600 && vad_preroll.len() > 1 {
+                            bytes -= vad_preroll.pop_front().unwrap().len();
+                        }
+                        if state == Speech::Start {
+                            burst_until = Instant::now() + Duration::from_millis(900);
+                            for pre in vad_preroll.drain(..) {
                                 let _ = client.send_audio(&pre);
                             }
                             update_snapshot(&app, &snapshot, |s| {
@@ -632,19 +583,7 @@ fn run_loop(
                         }
                     } else {
                         let _ = client.send_audio(&pcm);
-                        if level >= keep_level {
-                            vad_last_voice = Some(now);
-                        }
-                        let quiet_ms = vad_last_voice
-                            .map(|t| t.elapsed().as_millis())
-                            .unwrap_or(0);
-                        let speech_ms = vad_speech_started
-                            .map(|t| t.elapsed().as_millis())
-                            .unwrap_or(0);
-                        if (quiet_ms >= 720 && speech_ms >= 240) || speech_ms >= 14_000 {
-                            vad_speaking = false;
-                            vad_speech_started = None;
-                            vad_last_voice = None;
+                        if state == Speech::End {
                             let _ = client.capture_once();
                             last_frame = Instant::now();
                             task_active = true;
@@ -725,7 +664,7 @@ fn run_loop(
                 SessionCmd::StopAll(reason) => {
                     live_on = false;
                     hands_free_on = false;
-                    vad_speaking = false;
+                    speech_gate = SpeechGate::default();
                     vad_preroll.clear();
                     task_active = false;
                     post_action_capture_at = None;
@@ -791,7 +730,9 @@ fn run_loop(
             let _ = client.capture_once();
             last_frame = Instant::now();
         } else if !client.stopped() {
-            let interval = if task_active {
+            let interval = if live_on && Instant::now() < burst_until {
+                Some(Duration::from_millis(150))
+            } else if task_active {
                 Some(active_frame_interval)
             } else if live_on {
                 Some(live_idle_frame_interval)
@@ -830,7 +771,10 @@ fn run_loop(
                     if step > 0 {
                         accum -= step as f64;
                         #[cfg(windows)]
-                        freefall_windows::win::scroll_wheel_smooth(step * (dir as i32));
+                        if !freefall_windows::win::scroll_wheel_smooth(step * (dir as i32)) {
+                            continuous_scroll = None;
+                            continue;
+                        }
                     }
                     continuous_scroll = Some((dir, speed, accum, Instant::now(), base_input));
                 }
@@ -917,7 +861,12 @@ fn run_loop(
                     SessionEvent::LiveActivity(act) => {
                         let mut s = snapshot.lock().unwrap();
                         match act.who {
-                            freefall_protocol::Speaker::User => s.user_speaking = act.active,
+                            freefall_protocol::Speaker::User => {
+                                s.user_speaking = act.active;
+                                if act.active {
+                                    burst_until = Instant::now() + Duration::from_millis(900);
+                                }
+                            }
                             freefall_protocol::Speaker::Agent => {
                                 s.agent_speaking = act.active;
                                 if act.interrupted == Some(true)
@@ -946,6 +895,9 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::Label { label, detail } => {
+                        if matches!(label.as_str(), "Listening" | "Ready" | "Idle") && !client.stopped() {
+                            let _ = app.emit("freefall:cursor-home", ());
+                        }
                         let mut s = snapshot.lock().unwrap();
                         s.buddy_state = label_to_buddy(&label).into();
                         if let Some(ref d) = detail
@@ -1034,7 +986,7 @@ fn run_loop(
                             });
                         }
                         if let Some(win) = app.get_webview_window("confirm") {
-                            let _ = win.set_size(tauri::LogicalSize::new(460.0, 108.0));
+                            let _ = win.set_size(tauri::LogicalSize::new(460.0, 290.0));
                             if let Ok(Some(monitor)) = win.primary_monitor() {
                                 let scale = monitor.scale_factor();
                                 let m_pos = monitor.position();
@@ -1060,7 +1012,7 @@ fn run_loop(
                     SessionEvent::Stopped(reason) => {
                         live_on = false;
                         hands_free_on = false;
-                        vad_speaking = false;
+                        speech_gate = SpeechGate::default();
                         vad_preroll.clear();
                         task_active = false;
                         post_action_capture_at = None;
@@ -1091,11 +1043,6 @@ fn run_loop(
                     }
                     SessionEvent::PointerTarget { x, y, clicking } => {
                         ensure_overlay_visible(&app);
-                        last_cursor = None;
-                        if clicking && settings.mode.to_protocol() == Mode::Drive {
-                            // Native glide already emitted the click and returned to center.
-                            continue;
-                        }
                         let _ = app.emit(
                             "freefall:cursor",
                             AiCursorEvent {
@@ -1115,7 +1062,9 @@ fn run_loop(
                     }
                     SessionEvent::CommandExecuted => {
                         // Let the target window repaint briefly (~70 ms), then push a fresh frame.
-                        post_action_capture_at = Some(Instant::now() + Duration::from_millis(70));
+                        burst_until = Instant::now() + Duration::from_millis(900);
+                        post_action_capture_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(70));
+                        let _ = app.emit("freefall:cursor-home", ());
                     }
                     SessionEvent::ContinuousScroll { active, direction, speed } => {
                         if active {

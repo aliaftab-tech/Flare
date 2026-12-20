@@ -1,3 +1,4 @@
+import { UpdateNotice } from "../components/UpdateNotice";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   ArrowUp,
@@ -24,17 +25,12 @@ import {
 
 const MODES: AppMode[] = ["dry-run", "background", "drive", "guide"];
 
-// Symmetrical waveform envelope matching Image 1's elegant coral bars
+// Symmetrical voice waveform envelope.
 const WAVE_ENV = [
   0.06, 0.08, 0.12, 0.18, 0.28, 0.16, 0.36, 0.24, 0.52, 0.34, 0.72, 1.0,
   0.48, 0.66, 0.32, 0.44, 0.22, 0.30, 0.18, 0.13, 0.09, 0.06,
 ];
 
-/**
- * Main Floating Command Palette Launcher — designed to match Image 1.
- * Real translucent glass surface (no baked wallpaper), draggable header,
- * borderless multiline input, live coral voice waveform, single Mode dropdown.
- */
 export function Popover() {
   const [snap, setSnap] = useState<SessionSnapshot | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -61,7 +57,6 @@ export function Popover() {
 
     const unSnap = api.onSnapshot((s) => {
       setSnap(s);
-      api.getSettings().then((st) => applyTheme(st.theme)).catch(() => {});
     });
     const unMic = api.onMicLevel(setMicLevel);
     const unOpen = api.onLauncherOpened(() => {
@@ -109,7 +104,7 @@ export function Popover() {
     const el = inputRef.current;
     if (!el) return;
     el.style.height = "40px";
-    el.style.height = `${Math.min(108, el.scrollHeight)}px`;
+    el.style.height = `${Math.min(74, el.scrollHeight)}px`;
   }, [task]);
 
   const updateSettings = async (patch: Partial<AppSettings>) => {
@@ -235,14 +230,14 @@ export function Popover() {
         style={{ color: "var(--ff-ink)" }}
       >
         {/* Header — draggable, no native title bar */}
-        <header className="drag-region h-[46px] px-6 pt-1.5 flex items-center justify-between shrink-0">
+        <header data-tauri-drag-region className="drag-region h-[46px] px-6 pt-1.5 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <DropMark size={24} />
             <span className="text-[15px] font-semibold tracking-[-0.01em]" style={{ color: "var(--ff-ink)" }}>
               Flare
             </span>
             <span className="w-[1px] h-[16px]" style={{ background: "var(--ff-hairline-strong)" }} />
-            <div className="flex items-center gap-2 text-[13px] font-normal" style={{ color: "var(--ff-ink2)" }}>
+            <div className="ff-status flex items-center gap-2 text-[13px] font-normal" style={{ color: "var(--ff-ink2)" }}>
               <span
                 className={`w-[7.5px] h-[7.5px] rounded-full ${isListening || buddy === "thinking" || buddy === "working" ? "ff-dot-pulse" : ""}`}
                 style={{ background: statusDot }}
@@ -252,6 +247,7 @@ export function Popover() {
           </div>
 
           <div className="no-drag flex items-center gap-1.5">
+            <UpdateNotice />
             <button
               type="button"
               onClick={() => api.openWindow("history")}
@@ -274,9 +270,9 @@ export function Popover() {
         </header>
 
         {/* Center Command Input + Coral Voice Waveform */}
-        <div className="px-6 pt-1 pb-3 flex items-center gap-4 min-h-[76px]">
-          <div className="flex-1 min-w-0 flex items-center relative">
-            {/* Custom prominent coral caret matching Image 1 when empty & focused */}
+        <div className="ff-composer px-6 flex items-center gap-4 flex-1 min-h-0">
+          <div className="flex-1 min-w-0 flex items-center relative max-h-full">
+
             {task.length === 0 && focused && (
               <span
                 className="ff-caret w-[2.5px] h-[34px] rounded-full mr-2 shrink-0 pointer-events-none"
@@ -291,8 +287,8 @@ export function Popover() {
               onKeyDown={handleKeyDown}
               onFocus={() => setFocused(true)}
               onBlur={() => setFocused(false)}
-              placeholder="What should I do?"
-              className="w-full bg-transparent border-0 outline-none resize-none text-[27px] font-light tracking-[-0.02em] leading-[36px] placeholder:opacity-65 overflow-y-auto"
+              aria-label="Command" placeholder={isListening ? "Listening…" : "What should I do?"}
+              className="w-full bg-transparent border-0 outline-none resize-none text-[27px] font-light tracking-[-0.02em] leading-[36px] placeholder:opacity-100 overflow-y-auto"
               style={{
                 color: "var(--ff-ink)",
                 caretColor: task.length === 0 ? "transparent" : "var(--ff-canopy)",
@@ -365,14 +361,13 @@ export function Popover() {
         {/* Thin translucent horizontal separator */}
         <div className="h-[1px] mx-0" style={{ background: "var(--ff-hairline)" }} />
 
-        {/* Bottom Toolbar (Image 1) */}
-        <div className="h-[52px] px-5 flex items-center justify-between shrink-0 relative">
+        <div className="ff-tools h-[52px] px-5 flex items-center justify-between shrink-0 relative">
           <div className="flex items-center gap-2.5">
             {/* Single Mode Dropdown */}
             <div className="relative" ref={menuRef}>
               <button
                 type="button"
-                onClick={() => setModeOpen((o) => !o)}
+                aria-expanded={modeOpen} aria-label="Choose control mode" onClick={() => setModeOpen((o) => !o)}
                 className="h-[32px] px-2.5 rounded-lg flex items-center gap-2 text-[13.5px] font-normal ff-hover transition-colors cursor-pointer"
                 style={{ color: "var(--ff-ink)" }}
               >
@@ -383,7 +378,7 @@ export function Popover() {
 
               {modeOpen && (
                 <div
-                  className="absolute bottom-[40px] left-0 w-[356px] rounded-2xl p-1.5 z-50 ff-glass-launcher"
+                  className="ff-modes absolute bottom-[40px] left-0 w-[435px] rounded-2xl p-1.5 z-50 ff-glass-launcher"
                   style={{ borderColor: "var(--ff-hairline-strong)" }}
                 >
                   <div className="grid grid-cols-2 gap-1">

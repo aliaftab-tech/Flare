@@ -426,3 +426,44 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
     );
     assert!(b.input.held().is_empty(), "nothing went down");
 }
+
+#[test]
+fn drive_click_presses_the_fixture_once_without_moving_windows_cursor() {
+    if !enabled() { return; }
+    use freefall_client_core::lines::Button;
+    use freefall_client_core::plan::PlannedEvent::*;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
+    win::init().unwrap();
+    let fixture = fixture();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let hwnd = loop {
+        let mut pid = 0;
+        // SAFETY: read the foreground process, never interact with unrelated windows.
+        let front = unsafe { GetForegroundWindow() };
+        unsafe { GetWindowThreadProcessId(front, Some(&mut pid)); }
+        if pid == fixture.pid { break front; }
+        assert!(Instant::now() < deadline, "fixture did not become foreground");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let cursor = || {
+        let mut at = POINT::default();
+        // SAFETY: valid output pointer.
+        unsafe { GetCursorPos(&mut at) }.unwrap();
+        (at.x, at.y)
+    };
+    let mut point = POINT { x: 170, y: 127 };
+    // SAFETY: the coordinate is inside the fixture's Press me button.
+    assert!(unsafe { ClientToScreen(hwnd, &mut point) }.as_bool());
+    let mut b = win::backends(None, false).unwrap();
+    let before = cursor();
+    b.input.post(&[
+        MouseMove { x: point.x as f64, y: point.y as f64 },
+        MouseDown { button: Button::Left },
+        MouseUp { button: Button::Left },
+    ], Mode::Drive, None).unwrap();
+    assert!(fixture.out.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("pressed name="));
+    assert!(fixture.out.recv_timeout(Duration::from_millis(250)).is_err());
+    assert_eq!(cursor(), before);
+}

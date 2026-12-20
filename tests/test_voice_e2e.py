@@ -204,7 +204,7 @@ def wire(cfg, body, monkeypatch):
     from freefall.server.session import HEADER
 
     planner = FakeProvider("scripted", SCRIPT)
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_a, **_k: planner)
+    monkeypatch.setattr("freefall.server.session.get_provider_with_fallbacks", lambda *_a, **_k: planner)
     buf = io.BytesIO()
     Image.new("RGB", (320, 200), "white").save(buf, "JPEG")
 

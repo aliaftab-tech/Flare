@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 import { MASCOT_HOTSPOT_X, MASCOT_HOTSPOT_Y, MascotSvg, type MascotExpression } from "../components/DropBuddy";
 import { api, type BuddyState, type InkDrawDto } from "../lib/tauri";
@@ -67,6 +68,23 @@ export function Overlay() {
       setItems([]);
     });
 
+    const home = () => {
+      lastClickRef.current = false;
+      setResting(true);
+      const center = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+      if (posRef.current.x < -50) posRef.current = { ...center };
+      targetRef.current = center;
+      setCursorVisible(true);
+    };
+    const onResize = () => {
+      if (!lastClickRef.current) home();
+    };
+    window.addEventListener("resize", onResize);
+    const unHome = listen("freefall:cursor-home", () => {
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(home, 350);
+    });
+    home();
     const unCursor = api.onCursor((cur) => {
       window.clearTimeout(idleTimer);
       if (!cur.active) {
@@ -79,11 +97,11 @@ export function Overlay() {
       }
       // Keep the last pointer visible between steps, even when guide ink clears.
       setResting(false);
-      idleTimer = window.setTimeout(() => setResting(true), 2500);
+      idleTimer = window.setTimeout(home, 700);
       const dpr = window.devicePixelRatio || 1;
-      const lx = cur.x / dpr;
-      const ly = cur.y / dpr;
-      // The native glide begins at the current mouse position.
+      const lx = Math.max(0, Math.min(window.innerWidth - 24, cur.x / dpr));
+      const ly = Math.max(0, Math.min(window.innerHeight - 24, cur.y / dpr));
+      // Only animate the overlay.
       if (posRef.current.x < -50) {
         posRef.current = { x: lx, y: ly };
       }
@@ -111,7 +129,7 @@ export function Overlay() {
     const tick = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
-      const alpha = 1 - Math.exp(-24 * dt);
+      const alpha = 1 - Math.exp(-18 * dt);
       const dx = targetRef.current.x - posRef.current.x;
       const dy = targetRef.current.y - posRef.current.y;
       posRef.current.x += dx * alpha;
@@ -142,6 +160,8 @@ export function Overlay() {
       unSnap.then((fn) => fn());
       unDraw.then((fn) => fn());
       unClear.then((fn) => fn());
+      window.removeEventListener("resize", onResize);
+      unHome.then((fn) => fn());
       unCursor.then((fn) => fn());
       window.clearTimeout(idleTimer);
       timers.forEach((t) => window.clearTimeout(t));
@@ -280,8 +300,8 @@ export function Overlay() {
         ref={buddyRef}
         className="absolute top-0 left-0 pointer-events-none will-change-transform transition-opacity duration-300"
         style={{
-          opacity: cursorVisible ? (resting ? 0.78 : 1) : 0,
-          filter: "drop-shadow(0 2px 6px rgba(0, 0, 0, 0.28))",
+          opacity: cursorVisible ? (resting ? 0.92 : 1) : 0,
+          filter: "drop-shadow(0 1px 1px rgba(39, 14, 6, 0.32)) drop-shadow(0 4px 6px rgba(168, 54, 22, 0.24))",
         }}
       >
         <MascotSvg

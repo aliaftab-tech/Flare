@@ -9,6 +9,7 @@ mod secrets;
 mod session_mgr;
 mod state;
 mod store;
+mod updates;
 
 use std::sync::{Arc, Mutex};
 
@@ -538,6 +539,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
+            updates::desktop_update,
             commands::get_settings,
             commands::save_settings,
             commands::list_provider_keys,

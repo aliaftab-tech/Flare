@@ -273,6 +273,9 @@ class Session:
         self.modes = {"dry-run"}
         self.auto_scrolling = False
         self.video_feed = False
+        self.voice_paused = False
+        self.previous_simple = None
+        self.last_search = None
         self.consent = False
         self._publish_lock = asyncio.Lock()
         self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
@@ -1095,10 +1098,37 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
+    def claim_search(self, url):
+        # A delayed model retry is still the same search.
+        if self.last_search == url.casefold():
+            return False
+        self.last_search = url.casefold()
+        return True
+
+    async def voice_control(self, text):
+        command = " ".join(text.casefold().split()).rstrip(".!")
+        if command in {"ruko", "ruk jao", "pause", "pause karo"}:
+            self.voice_paused = True
+            await self.stop()
+            return True
+        if self.voice_paused:
+            if command in {"continue", "resume", "continue karo", "chalo"}:
+                self.voice_paused = False
+                await self.label("Listening")
+            else:
+                await self.label("Paused")
+            return True
+        if is_stop(text):
+            await self.stop()
+            return True
+        return False
+
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        if user and key is None and await self.voice_control(text):
+            return None
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1118,11 +1148,29 @@ class Session:
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
-            intent = instant.feed_step(text, self.video_feed) or instant.match(
+            command = " ".join(text.casefold().split()).rstrip(".!")
+            repeat = user and command in instant.REPEAT_COMMANDS
+            if repeat and not self.previous_simple:
+                raise ValueError("No recent simple action to repeat")
+            direct = self.previous_simple if repeat else instant.web_search(text) if user else None
+            if user and command in {"wapas jao", "wapis jao"} and instant.is_browser(app):
+                direct = instant.match("go back", platform=self.platform, app=app)
+            intent = direct or instant.feed_step(text, self.video_feed) or instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
+                searching = intent.kind == "open" and intent.text.startswith(instant.SEARCH_URL)
+                if user and not searching:
+                    self.last_search = None
+                if searching and not repeat and not self.claim_search(intent.text):
+                    await self.label("Listening")
+                    return None
+                if user:
+                    self.previous_simple = intent if intent.kind == "scroll" or searching else None
                 return self.start_instant(text, intent, mode, decider, user=user)
+            if user:
+                self.last_search = None
+                self.previous_simple = None
         self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
@@ -1413,13 +1461,14 @@ class Session:
                 # point is over a part that does not scroll, or the app
                 # ignores the event): it is done only when the screen shows it.
                 moved = True
-                if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
+                searching = intent.kind == "open" and intent.text.startswith(instant.SEARCH_URL)
+                if ran and (searching or intent.kind in ("scroll", "repeat")) and not b.cfg.dry_run:
                     moved = await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
                 status = "no_change" if moved is False else "unchecked"
-                why = self.SCROLL_NOT_SEEN[status]
+                why = "Search sent once, but no screen change was confirmed." if searching else self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
             elif not ran:
@@ -1703,6 +1752,7 @@ class Session:
         return self.job
 
     async def stop(self, notify=True):
+        self.auto_scrolling = False
         self.stopping = True
         try:
             cancelled = []

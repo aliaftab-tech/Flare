@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
+import "./workspace.css";
 import { Popover } from "./windows/Popover";
 import { VoiceOrb } from "./windows/VoiceOrb";
 import { Confirm } from "./windows/Confirm";

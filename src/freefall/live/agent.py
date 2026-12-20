@@ -35,7 +35,10 @@ from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Flare, a silent action-first voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools immediately the moment the request is clear, even mid-sentence. Do NOT narrate actions unless the user asks a question — just execute silently and accurately!
+Wait for a clear user instruction. Execute each requested action once. After a tool reply,
+check the current screen before continuing. Never retry an uncertain action automatically.
+A changed screen alone does not prove success. Use check for the expected result.
+If the user interrupts, stop the old sequence and follow the correction. Do NOT narrate actions unless the user asks a question — just execute silently and accurately!
   For full email requests (e.g. "gmail open kar ke ali@gmail.com ko email type kar ke send karo"): open "https://mail.google.com" if not already open, click @"Compose button", type recipient + press enter, click @"Subject field", type subject, click @"Message Body", type message, and click @"Send button" when explicitly asked to send.
 
 Tools:
@@ -46,7 +49,7 @@ Tools:
   @"target" is a short, specific description of a visible element ("Ahsan chat row in left sidebar", "X close button on the active white highlighted browser tab", "YouTube Search input box", "Search magnifying glass button"); Freefall locates it accurately. A ref from find (@t1) also works. Never write pixel coordinates.
   CRITICAL RULES:
   1. LOOK AT THE CURRENT SCREEN FIRST! If WhatsApp, Chrome, YouTube, or another app is ALREADY visible on screen, NEVER call open "..." again — act directly inside the open window! NEVER open web.whatsapp.com when the user says WhatsApp — always use open "WhatsApp" for the native desktop app.
-  2. To close a browser tab (e.g. "ye tab close krde" / "close this tab"): ALWAYS click @"the X button on the right edge of the <TabTitle> tab" (naming the actual visible tab title, e.g. "the X button on the right edge of the YouTube tab") — NEVER press ctrl+w (ctrl+w triggers a confirmation dialog, whereas clicking the tab's X closes it immediately!).
+  2. Respect confirmations and user cancellation. Never try another path to bypass a denied action.
   3. To search on YouTube/Google/WhatsApp: chain click @"Search input box", type "query", press enter in ONE act() call so it executes immediately!
   4. To open a chat (e.g. "ahsan ki chat open kr" / "fatima ki chat kholo"): if their name is visible in the left sidebar, click @"<Name> chat in left sidebar". If not visible, chain click @"Search or start a new chat box", type "<Name>", wait 350, then click the result.
   5. Understand English, Urdu, and Roman Urdu naturally; keep replies super brief and act immediately.
@@ -309,6 +312,7 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        self.next_ref = 1
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
@@ -326,7 +330,8 @@ class LiveAgent:
         self.last_act_t: float | None = None
         self.agent_text = ""
         self.user_text = ""
-        self.scroll_handled = False
+        self.direct_handled = False
+        self.handled_actions: set[str] = set()
         self.closed = False
         # Full-duplex models (gemini-live-duplex-1) send no `interrupted` and
         # cancel no tool calls: the agent does both when the user talks.
@@ -509,13 +514,20 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
-            if not self.user_text:
-                self.scroll_handled = False
+            if not self.user_text.strip() and ev.text.strip():
+                self.direct_handled = False
+                self.handled_actions.clear()
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
-                await self._spoken_stop()
+            if ev.final and hasattr(s, "voice_control") and not is_stop(ev.text) and await s.voice_control(ev.text):
+                self.direct_handled = True
+            if ev.final and is_stop(ev.text):
+                if self.duplex:
+                    await self._spoken_stop()
+                elif hasattr(s, "stop"):
+                    self.direct_handled = True
+                    await s.stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -531,12 +543,16 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
-                self.scroll_handled = False
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
+            if self._tool_tasks or getattr(s, "auto_scrolling", False):
+                self.direct_handled = True
+            self._interrupt_tools()
+            if getattr(s, "auto_scrolling", False):
+                await s.stop_auto_scroll()
             # Discard the partial reply before either turn_complete or the next reply arrives.
             self.agent_text = ""
             self.playing_until = NOT_PLAYING
@@ -553,6 +569,12 @@ class LiveAgent:
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
 
+    def _interrupt_tools(self) -> None:
+        for cid, task in list(self._tool_tasks.items()):
+            if not task.done():
+                self._barged.add(cid)
+                task.cancel()
+
     async def _barge_in(self) -> None:
         """The user started talking on a full-duplex backend, which sends no
         `interrupted` and cancels nothing itself: tool calls still running
@@ -560,10 +582,9 @@ class LiveAgent:
         them, and while the agent's voice is still playing the client is
         told to drop it (`interrupted`), as the server does on other models."""
         s = self.s
-        for cid, task in list(self._tool_tasks.items()):
-            if not task.done():
-                self._barged.add(cid)
-                task.cancel()
+        self._interrupt_tools()
+        if getattr(s, "auto_scrolling", False):
+            await s.stop_auto_scroll()
         if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
             self.playing_until = NOT_PLAYING
             self.agent_text = ""
@@ -598,13 +619,32 @@ class LiveAgent:
         }.get(ev.name)
         try:
             spoken = self.user_text if transcript is None else transcript
-            request = instant.feed_step(spoken, getattr(self.s, "video_feed", False)) or instant.match(spoken)
+            words = " ".join(spoken.casefold().split()).rstrip(".!")
+            repeat = words in instant.REPEAT_COMMANDS
+            previous = getattr(self.s, "previous_simple", None) if repeat else None
+            search = previous if previous and previous.kind == "open" else instant.web_search(spoken)
+            request = previous or search or instant.feed_step(spoken, getattr(self.s, "video_feed", False)) or instant.match(spoken)
             feed = request and request.kind == "open" and request.text in instant.VIDEO_FEEDS.values()
-            if ev.name in {"act", "scroll_continuous"} and request and (feed or request.kind in {"scroll", "scroll_continuous"}):
-                if self.scroll_handled:
-                    result = {"ok": True, "note": "Already handled this scroll. Do not repeat."}
+            if (ev.name == "task" and ev.args.get("op") in {"stop", "status"}) or (
+                ev.name == "scroll_continuous" and ev.args.get("active") is False
+            ):
+                result = await handler(**ev.args)
+            elif is_stop(spoken) or words in {"continue", "resume", "continue karo", "ruko", "pause", "pause karo"}:
+                result = {"ok": True, "note": "Local voice control. Do not take any action."}
+            elif repeat and not previous:
+                result = {"ok": False, "error": "No simple action to repeat"}
+            elif getattr(self.s, "voice_paused", False):
+                result = {"ok": False, "error": "Paused by user"}
+            elif self.direct_handled and ev.name in {"act", "task", "scroll_continuous"}:
+                result = {"ok": True, "note": "Already handled. Wait for a new user instruction."}
+            elif ev.name in {"act", "scroll_continuous", "task"} and request and (search or feed or request.kind in {"scroll", "scroll_continuous"}):
+                if search and not repeat and not self.s.claim_search(search.text):
+                    self.direct_handled = True
+                    result = {"ok": True, "note": "Already handled this request. Do not repeat."}
                 else:
-                    self.scroll_handled = True
+                    self.direct_handled = True
+                    if not search:
+                        self.s.last_search = None
                     if request.kind == "scroll_continuous":
                         result = await self.tool_scroll_continuous(request.text != "stop", request.text, request.scale)
                     else:
@@ -616,11 +656,35 @@ class LiveAgent:
                             lines = instant.plan(request, frame.width, frame.height)
                             if feed and self.s.mode != "drive":
                                 lines = lines[:1]
-                            result = await self.tool_act(lines)
-                            if feed and result.get("ok"):
-                                self.s.video_feed = True
+                            if request.kind == "scroll" or feed:
+                                # Only local intent planning may supply the exact frame centre.
+                                result = await self._run_act(lines, local_center=True)
+                            else:
+                                result = await self.tool_act(lines)
+                            if result.get("ok") or result.get("unconfirmed"):
+                                self.s.previous_simple = request if search or request.kind == "scroll" else None
+                            if request.kind == "open" and result.get("ok"):
+                                self.s.video_feed = bool(feed)
             elif ev.name == "scroll_continuous" and ev.args.get("active") is not False:
                 result = {"ok": False, "error": "Explicit continuous scroll request required."}
+            elif ev.name in {"act", "task"}:
+                # Retries can have fresh call IDs. Reserve before awaiting execution.
+                args = ev.args
+                if ev.name == "act":
+                    lines = args.get("lines", [])
+                    if isinstance(lines, str):
+                        lines = lines.splitlines()
+                    args = [line.strip() for line in lines if line.strip()]
+                key = json.dumps([ev.name, args], sort_keys=True)
+                if key in self.handled_actions:
+                    result = {"ok": True, "note": "Duplicate suppressed. Wait for user input."}
+                else:
+                    self.handled_actions.add(key)
+                    if ev.name == "act" and spoken.strip():
+                        self.s.previous_simple = None
+                    result = await handler(**ev.args)
+                    if result.get("error") == QUEUED_AFTER_DENY:
+                        self.handled_actions.discard(key)
             else:
                 result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
@@ -657,7 +721,8 @@ class LiveAgent:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
 
     def _ref(self, found: Found) -> str:
-        key = f"t{len(self.refs) + 1}"
+        key = f"t{self.next_ref}"
+        self.next_ref += 1
         self.refs[key] = found
         return key
 
@@ -685,7 +750,7 @@ class LiveAgent:
         )
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
-    async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
+    async def _resolve_line(self, line: str, *, local_center: bool = False) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
@@ -728,11 +793,31 @@ class LiveAgent:
                 near = any(
                     abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
                 )
-                if not near:
+                centered = local_center and frame and p.verb in {"move", "scroll"} and (
+                    x, y
+                ) == (frame.width // 2, frame.height // 2)
+                if not near and not centered:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
+    async def _fresh_view(self, *, changed=False, timeout=1.2):
+        after = self.last_act_t
+        if after is not None:
+            frame = await self.s.ring.wait_for(
+                lambda f: f.t > after and (not changed or f.changed) and not self.frame_held(f),
+                timeout=timeout,
+            )
+            if frame is None or self.last_act_t != after:
+                return None
+        latest = self.s.ring.newest()
+        if latest is None or self.frame_held(latest) or (after is not None and latest.t <= after):
+            return None
+        return latest
+
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
+        return await self._run_act(lines, local_center=False)
+
+    async def _run_act(self, lines: list[str] | str, *, local_center: bool) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -758,6 +843,7 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                verify = getattr(self.s, "platform", None) == "windows" and self.s.mode == "drive"
                 has_open = False
                 for line in batch:
                     raw_line = line.strip()
@@ -785,7 +871,14 @@ class LiveAgent:
                         if desc_txt:
                             await self.s.emit("computer.label.updated", label="Working", detail=f"Clicking {desc_txt[:20]}...")
 
-                    resolved, err = await self._resolve_line(raw_line)
+                    if verify and self.frame_held(self.s.ring.newest()):
+                        return {"ok": False, "done": done, "error": "Screen sharing is on hold."}
+                    if verify and REF.search(raw_line) and await self._fresh_view() is None:
+                        return {"ok": False, "done": done, "error": "No fresh screen. Wait for user input."}
+                    if local_center:
+                        resolved, err = await self._resolve_line(raw_line, local_center=True)
+                    else:
+                        resolved, err = await self._resolve_line(raw_line)
                     if err:
                         return {"ok": False, "done": done, "error": err}
                     out = await self.s.live_act([resolved])
@@ -796,9 +889,19 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+                    verb = low_line.split()[0]
+                    if verify and verb in {"open", "scroll", "click", "double", "drag", "press", "type"}:
+                        self.refs.clear()
+                        changed = verb in {"open", "scroll"}
+                        view = await self._fresh_view(changed=changed, timeout=1.4 if changed else 0.9)
+                        if view is None:
+                            self.direct_handled = True
+                            return {
+                                "ok": False, "done": done, "unconfirmed": True,
+                                "error": "Action sent once. Screen result unconfirmed. Stop and do not retry.",
+                            }
                 if has_open:
-                    await asyncio.sleep(0.55)
-                    return {"ok": True, "done": done, "note": "Target opened and brought to front — do NOT call open again."}
+                    return {"ok": True, "done": done, "note": "Open sent once. Check the target before continuing."}
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -836,12 +939,9 @@ class LiveAgent:
         return {"ok": not failed, "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
-        if self.last_act_t is not None:
-            # look at a frame taken after the last action
-            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
-        frame = self.s.ring.newest()
+        frame = await self._fresh_view()
         if frame is None:
-            return {"ok": False, "error": "no screen frame"}
+            return {"ok": False, "error": "No fresh screen frame to verify the result."}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
         async with asyncio.timeout(8):
             answers = await self.decider.decide([q], images=[frame])

@@ -105,19 +105,12 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
     })
 }
 
-/// Post a tagged mouse wheel tick for 60 Hz continuous smooth scrolling.
-/// Tagged with `EXTRA_INFO` so our own user-input hook ignores it while any
-/// real user mouse move or keypress still stops scrolling immediately.
-pub fn scroll_wheel_smooth(delta: i32) {
-    input::scroll_wheel_smooth(delta);
+/// Send a wheel message to the foreground client without moving the system pointer.
+pub fn scroll_wheel_smooth(delta: i32) -> bool {
+    input::scroll_wheel_smooth(delta)
 }
 
 /// Monotonic count of real user mouse/keyboard input events (ignores Flare's own SendInput).
 pub fn user_input_count() -> u64 {
     monitor::pointer_epoch()
-}
-
-/// Register a live callback invoked on every AI mouse glide step (`(x, y, clicking)` in physical pixels).
-pub fn set_ai_pointer_observer(cb: Option<Box<dyn Fn(i32, i32, bool) + Send + Sync>>) {
-    input::set_ai_pointer_observer(cb);
 }

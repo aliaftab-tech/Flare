@@ -23,3 +23,8 @@ dist/
 .pytest_cache/
 *.sqlite
 *.mp4
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.tsbuildinfo

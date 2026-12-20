@@ -1,12 +1,12 @@
 //! Input. Background mode: window messages posted to the bound target only
 //! (the window under the point, or the target's focused window), checked
 //! against the target's pid and start time; the pointer never moves.
-//! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
+//! Drive mode: foreground-window pointer messages and tagged keyboard records,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::sync::Mutex;
+
 use std::time::Duration;
 
 use freefall_client_core::backend::Input;
@@ -210,83 +210,6 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
-/// Optional live pointer observer so the Flare desktop overlay mascot glides
-/// in real time alongside every Win32 smooth mouse glide step!
-type PointerObserver = Box<dyn Fn(i32, i32, bool) + Send + Sync>;
-static AI_POINTER_OBSERVER: Mutex<Option<PointerObserver>> = Mutex::new(None);
-
-pub fn set_ai_pointer_observer(cb: Option<PointerObserver>) {
-    if let Ok(mut guard) = AI_POINTER_OBSERVER.lock() {
-        *guard = cb;
-    }
-}
-
-fn notify_ai_pointer(x: i32, y: i32, clicking: bool) {
-    if let Ok(guard) = AI_POINTER_OBSERVER.lock()
-        && let Some(cb) = guard.as_ref()
-    {
-        cb(x, y, clicking);
-    }
-}
-
-/// Smoothly glide the real Windows mouse pointer + Flare flame mascot along a
-/// distance-dependent path with a smooth start and landing.
-/// Stops immediately if the user moves their mouse or taps a key mid-flight.
-fn glide_pointer_to(tx: f64, ty: f64, screen: keys::VirtualScreen, will_click: bool) -> Result<(), String> {
-    let mut cur = POINT::default();
-    // SAFETY: GetCursorPos reads current physical cursor coordinates.
-    if unsafe { GetCursorPos(&mut cur) }.is_err() {
-        return Ok(());
-    }
-    notify_ai_pointer(cur.x, cur.y, false);
-    let sx = cur.x as f64;
-    let sy = cur.y as f64;
-    let dist = (tx - sx).hypot(ty - sy);
-    let steps: usize = if dist < 12.0 {
-        1
-    } else {
-        (10.0 + dist.sqrt() * 0.42).round().min(30.0) as usize
-    };
-    let base_user = monitor::pointer_epoch();
-    if base_user == u64::MAX { return Err("input monitor unavailable".into()); }
-    let flags = keys::MOUSEEVENTF_MOVE | keys::MOUSEEVENTF_ABSOLUTE | keys::MOUSEEVENTF_VIRTUALDESK;
-
-    for i in 1..=steps {
-        if monitor::pointer_epoch() != base_user {
-            return Err("interrupted: user took over the mouse".into());
-        }
-        let t = (i as f64) / (steps as f64);
-        // Ease in and out so the first visible frame doesn't jump ahead.
-        let eased = t * t * (3.0 - 2.0 * t);
-        let px = sx + (tx - sx) * eased;
-        let py = sy + (ty - sy) * eased;
-        if let (Ok(ax), Ok(ay)) = (
-            keys::absolute(px, screen[0], screen[2]),
-            keys::absolute(py, screen[1], screen[3]),
-        ) {
-            let _ = send(&[Record::Mouse {
-                dx: ax,
-                dy: ay,
-                data: 0,
-                flags,
-            }]);
-            notify_ai_pointer(px.round() as i32, py.round() as i32, false);
-        }
-        if i < steps {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    if will_click {
-        // Brief 28 ms landing pause + click animation trigger right on target
-        std::thread::sleep(Duration::from_millis(28));
-        if monitor::pointer_epoch() != base_user {
-            return Err("interrupted: user took over the mouse".into());
-        }
-        notify_ai_pointer(tx.round() as i32, ty.round() as i32, true);
-    }
-    Ok(())
-}
-
 impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
@@ -322,20 +245,25 @@ impl WinInput {
                 owned_by(front, target),
             )?;
         }
-        let (screen, front_layout) = screen_and_layout();
-        // Smoothly glide the real Windows cursor + Flare flame mascot to the first pointer
-        // target in this batch so actions visibly travel across the screen instead of teleporting!
-        let first_move = events.iter().find_map(|ev| match ev {
-            PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
-            _ => None,
-        });
-        let before_click = monitor::pointer_epoch();
-        let has_click = events.iter().any(|ev| matches!(ev, PlannedEvent::MouseDown { .. }));
-        if let Some((mx, my)) = first_move
-            && target.is_none()
-        {
-            glide_pointer_to(mx, my, screen, has_click)?;
+        // Never send physical mouse records, including on a failed virtual action.
+        if events.iter().any(|e| matches!(e, PlannedEvent::MouseMove { .. }
+            | PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. } | PlannedEvent::Scroll { .. })) {
+            let Some(PlannedEvent::MouseMove { x, y }) = events.first() else {
+                return Err("virtual pointer requires a target".into());
+            };
+            if events.iter().skip(1).any(|e| matches!(e, PlannedEvent::MouseMove { .. }))
+                || events.iter().filter(|e| matches!(e, PlannedEvent::MouseDown { .. })).count()
+                   != events.iter().filter(|e| matches!(e, PlannedEvent::MouseUp { .. })).count() {
+                return Err("virtual pointer does not support held buttons or drags".into());
+            }
+            let point = POINT { x: x.floor() as i32, y: y.floor() as i32 };
+            let binding = foreground_at(point)?;
+            if target.is_some_and(|bound| bound != binding) {
+                return Err("off_target_window".into());
+            }
+            return background(events, binding);
         }
+        let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
         // Checked again before each typed character after the first (#939
         // review): Esc, a takeover, a held modifier or another window in
@@ -362,29 +290,6 @@ impl WinInput {
         );
         self.held_layout.after_batch(&self.held, layout);
         driven?;
-        // Return only after a completed click sequence, never during a drag,
-        // held input, private targeting, or manual takeover.
-        if has_click && target.is_none() && self.held.is_empty()
-            && first_move.is_some() && events.iter().skip(1).all(|e|
-                matches!(e, PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. }))
-        {
-            use windows::Win32::Foundation::RECT;
-            use windows::Win32::Graphics::Gdi::ClientToScreen;
-            use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-            // SAFETY: read the current foreground window's client rectangle.
-            let window = unsafe { GetForegroundWindow() };
-            let mut rect = RECT::default();
-            if unsafe { GetClientRect(window, &mut rect) }.is_ok() && rect.right > 0 && rect.bottom > 0 {
-                let mut center = POINT { x: rect.right / 2, y: rect.bottom / 2 };
-                // SAFETY: center is a valid mutable point on this thread.
-                if unsafe { ClientToScreen(window, &mut center) }.as_bool()
-                    && monitor::pointer_epoch() == before_click
-                {
-                    // The click already succeeded. A cancelled return must not replay it.
-                    let _ = glide_pointer_to(center.x as f64, center.y as f64, screen, false);
-                }
-            }
-        }
         Ok("hid-events")
     }
 }
@@ -444,16 +349,31 @@ impl WinInput {
     }
 }
 
-/// Post a single tagged vertical wheel event for silky 60 Hz continuous scrolling.
-pub fn scroll_wheel_smooth(delta: i32) {
-    if delta == 0 {
-        return;
+fn foreground_at(point: POINT) -> Result<TargetBinding, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    // SAFETY: read-only window queries. Reject occluded or unrelated targets.
+    let (window, front) = unsafe { (WindowFromPoint(point), GetForegroundWindow()) };
+    if window.0.is_null() || front.0.is_null() || unsafe { GetAncestor(window, GA_ROOT) } != front {
+        return Err("off_target_window".into());
     }
-    let rec = Record::Mouse {
-        dx: 0,
-        dy: 0,
-        data: delta,
-        flags: keys::MOUSEEVENTF_WHEEL,
-    };
-    let _ = send(&[rec]);
+    let pid = probe::pid_of(window);
+    let start_time = probe::start_time(pid).ok_or("unknown target process")?;
+    Ok(TargetBinding { pid, start_time })
+}
+
+pub fn scroll_wheel_smooth(delta: i32) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rect = RECT::default();
+    // SAFETY: only query bounds and map coordinates for the foreground client.
+    let front = unsafe { GetForegroundWindow() };
+    if unsafe { GetClientRect(front, &mut rect) }.is_err() { return false; }
+    let mut point = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+    if !unsafe { ClientToScreen(front, &mut point) }.as_bool() { return false; }
+    let Ok(binding) = foreground_at(point) else { return false; };
+    // SAFETY: read-only lookup at the virtual wheel target.
+    let window = unsafe { WindowFromPoint(point) };
+    owned_by(window, binding) && post(window, background::WM_MOUSEWHEEL,
+        ((delta as u16) as usize) << 16, background::point_lparam(point.x, point.y)).is_ok()
 }

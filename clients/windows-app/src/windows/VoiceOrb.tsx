@@ -16,7 +16,6 @@ export function VoiceOrb() {
     api.getSettings().then((s) => applyTheme(s.theme)).catch(() => {});
     const un1 = api.onSnapshot((s) => {
       setSnap(s);
-      api.getSettings().then((st) => applyTheme(st.theme)).catch(() => {});
     });
     const un2 = api.onMicLevel(setMicLevel);
     return () => {
@@ -100,7 +99,7 @@ export function VoiceOrb() {
 
       {/* Sleek compact matte status pill: [• Status ■] */}
       <div
-        className="drag-region mt-1 h-[28px] pl-3 pr-1.5 rounded-full flex items-center gap-2 border ff-card-shadow"
+        data-tauri-drag-region className="ff-orb drag-region mt-1 h-[28px] pl-3 pr-1.5 rounded-full flex items-center gap-2 border ff-card-shadow"
         style={{
           background: "var(--ff-pill-bg)",
           borderColor: active ? "rgba(255, 112, 92, 0.52)" : "var(--ff-hairline-strong)",
@@ -111,7 +110,7 @@ export function VoiceOrb() {
           className={`w-[6.5px] h-[6.5px] rounded-full shrink-0 ${active ? "ff-dot-pulse" : ""}`}
           style={{ background: dotColor }}
         />
-        <span className="text-[12px] font-semibold tracking-[-0.01em] truncate max-w-[225px]">
+        <span className="text-[12px] font-semibold tracking-[-0.01em] truncate max-w-[195px]">
           {statusText}
         </span>
 

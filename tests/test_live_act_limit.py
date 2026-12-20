@@ -107,6 +107,7 @@ def test_one_spoken_scroll_overrides_continuous_tool_and_duplicate_calls():
 
     async def run():
         agent, act, _, _ = recording_agent()
+        del agent._resolve_line  # Exercise the real pointer checks instead of the recording stub.
         agent.s.ring.push(Frame(b"sample", 800, 600, 0.0))
         agent.s.stop_auto_scroll = AsyncMock()
         agent.user_text = "scroll karo"

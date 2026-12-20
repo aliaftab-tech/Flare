@@ -38,7 +38,7 @@ Section "Flare"
   CreateShortcut "$SMPROGRAMS\Flare.lnk" "${APP}" "" "$INSTDIR\Flare.ico" 0
   CreateShortcut "$DESKTOP\Flare.lnk" "${APP}" "" "$INSTDIR\Flare.ico" 0
   WriteRegStr HKCU "${KEY}" "DisplayName" "Flare Preview"
-  WriteRegStr HKCU "${KEY}" "DisplayVersion" "0.4.1-preview.2"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "0.4.1-preview.6"
   WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\Flare.ico"
   WriteRegStr HKCU "${KEY}" "Publisher" "Ali Aftab"
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"

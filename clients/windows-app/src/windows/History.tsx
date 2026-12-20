@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookmarkPlus, Play, Search, Trash2 } from "lucide-react";
+import { BookmarkPlus, History as HistoryIcon, ListRestart, Play, Search, Trash2 } from "lucide-react";
 import { StepGlyph } from "../components/StepGlyph";
 import {
   api,
@@ -83,19 +83,20 @@ export function History() {
 
   return (
     <div
-      className="w-full h-full flex overflow-hidden"
+      className="ff-library w-full h-full flex overflow-hidden"
       style={{ background: "var(--ff-surface)", color: "var(--ff-ink)" }}
     >
-      {/* Sidebar — exact macOS HistoryView split-view */}
+
       <aside
         className="w-[240px] shrink-0 border-r flex flex-col"
         style={{ background: "var(--ff-surface-sunken)", borderColor: "var(--ff-hairline)" }}
       >
+        <div className="ff-library-title"><HistoryIcon size={18} /> Activity</div>
         <div className="p-3 border-b space-y-2.5" style={{ borderColor: "var(--ff-hairline)" }}>
           <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg" style={{ background: "var(--ff-hairline)" }}>
             <button
               type="button"
-              onClick={() => setView("history")}
+              aria-pressed={view === "history"} onClick={() => setView("history")}
               className="py-1 rounded-md text-[12px] font-medium cursor-pointer"
               style={{
                 background: view === "history" ? "var(--ff-surface)" : "transparent",
@@ -106,7 +107,7 @@ export function History() {
             </button>
             <button
               type="button"
-              onClick={() => setView("routines")}
+              aria-pressed={view === "routines"} onClick={() => setView("routines")}
               className="py-1 rounded-md text-[12px] font-medium cursor-pointer"
               style={{
                 background: view === "routines" ? "var(--ff-surface)" : "transparent",
@@ -151,6 +152,8 @@ export function History() {
                       <button
                         key={t.id}
                         type="button"
+                        aria-current={activeTask?.id === t.id ? "true" : undefined}
+                        title={t.title}
                         onClick={() => setSelectedId(t.id)}
                         className="w-full px-2 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer"
                         style={{
@@ -248,26 +251,26 @@ export function History() {
                 Save frequent commands and run them in one click.
               </p>
             </div>
-            <div className="space-y-2.5 p-4 rounded-xl border" style={{ background: "var(--ff-surface-sunken)", borderColor: "var(--ff-hairline)" }}>
+            <div className="ff-routine-form space-y-3 p-5 rounded-xl border" style={{ background: "var(--ff-surface-sunken)", borderColor: "var(--ff-hairline)" }}>
               <input
                 type="text"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder="Routine name (e.g. Morning Summary)"
+                aria-label="Routine name" placeholder="Name your routine"
                 className="w-full rounded-lg px-3 py-2 text-[13px] border outline-none"
                 style={{ background: "var(--ff-surface)", borderColor: "var(--ff-hairline-strong)" }}
               />
               <textarea
                 value={newPrompt}
                 onChange={(e) => setNewPrompt(e.target.value)}
-                placeholder="Command to run..."
+                aria-label="Routine instructions" placeholder="What should Flare do?"
                 rows={3}
                 className="w-full rounded-lg px-3 py-2 text-[13px] border outline-none resize-none"
                 style={{ background: "var(--ff-surface)", borderColor: "var(--ff-hairline-strong)" }}
               />
               <button
                 type="button"
-                onClick={handleAddRoutine}
+                disabled={!newName.trim() || !newPrompt.trim()} onClick={handleAddRoutine}
                 className="px-4 py-2 rounded-lg text-[13px] font-semibold text-white ff-canopy-btn cursor-pointer"
               >
                 Save routine
@@ -277,8 +280,9 @@ export function History() {
         ) : activeTask ? (
           <div className="space-y-4">
             <div className="flex items-start justify-between gap-4">
-              <div>
-                <h2 className="text-[18px] font-semibold">{activeTask.title}</h2>
+              <div className="min-w-0">
+                <span className="ff-task-state" data-state={activeTask.state}>{activeTask.state}</span>
+                <h2 className="text-[20px] leading-tight font-semibold break-words">{activeTask.title}</h2>
                 <p className="text-[12px] mt-0.5" style={{ color: "var(--ff-ink2)" }}>
                   {new Date(activeTask.started_ms).toLocaleString()} • {activeTask.mode} • {formatElapsed(activeTask.duration_ms)}
                 </p>
@@ -303,10 +307,11 @@ export function History() {
               </div>
             )}
 
-            <div className="space-y-2.5 pt-1">
+            <div className="ff-timeline">
               <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: "var(--ff-ink3)" }}>
-                Steps
+                Steps · {activeTask.steps.length}
               </div>
+              {!activeTask.steps.length && <p className="ff-subtitle">No steps recorded.</p>}
               {activeTask.steps.map((s, i) => (
                 <div
                   key={i}
@@ -323,8 +328,13 @@ export function History() {
             </div>
           </div>
         ) : (
-          <div className="h-full flex items-center justify-center text-[13px]" style={{ color: "var(--ff-ink3)" }}>
-            Select a task to inspect its steps.
+          <div className="ff-empty">
+            <ListRestart size={32} />
+            <h2>{query ? "No matching tasks" : "No activity yet"}</h2>
+            <p>{query ? "Try a shorter search." : "Run a command to see its steps here."}</p>
+            <button type="button" onClick={() => query ? setQuery("") : api.openWindow("popover")}>
+              {query ? "Clear search" : "Open launcher"}
+            </button>
           </div>
         )}
       </main>

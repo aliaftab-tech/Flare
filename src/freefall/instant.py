@@ -37,6 +37,8 @@ from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
+from urllib.parse import quote_plus
+
 from .open_links import instant_link, link_error
 
 REPEAT_WINDOW_S = 15.0
@@ -550,6 +552,27 @@ def _scaled(v: int, k: float) -> int:
     if not v:
         return 0
     return int(math.copysign(max(40, round(abs(v) * k)), v))
+
+
+REPEAT_COMMANDS = frozenset({
+    "dobara", "dobara karo", "dobara kr", "phir se karo", "phir se",
+    "repeat", "repeat that", "do it again",
+})
+SEARCH_URL = "https://www.google.com/search?q="
+
+
+def web_search(text: str) -> Intent | None:
+    """Direct, explicit, single web queries. Leave multi-action instructions to the planner."""
+    phrase = " ".join(text.split()).rstrip(".!")
+    match = re.fullmatch(r"(?:please )?(?:google )?search (?:for )?([\w][\w .+-]{0,139})", phrase, re.I)
+    if not match:
+        match = re.fullmatch(r"([\w][\w .+-]{0,139}) search (?:kr|kro|karo|kar do|kr do)", phrase, re.I)
+    if not match:
+        return None
+    query = match[1].strip()
+    if re.search(r"\b(?:then|and then|phir|aur|my|inbox|files|emails|password|token|youtube|gmail)\b", query, re.I):
+        return None
+    return Intent("open", text=SEARCH_URL + quote_plus(query))
 
 
 def feed_step(text: str, in_feed: bool) -> Intent | None:

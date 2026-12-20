@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
+  Monitor, Moon, Sun, Power, Server, Mic, Volume2, AudioLines, Speech, ShieldCheck, Command, Headphones,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -95,9 +96,11 @@ const PROVIDER_META: Record<
 };
 
 function GlassSwitch({
+  label,
   checked,
   onChange,
 }: {
+  label: string;
   checked: boolean;
   onChange: (next: boolean) => void;
 }) {
@@ -105,6 +108,7 @@ function GlassSwitch({
     <button
       type="button"
       role="switch"
+      aria-label={label}
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       className="w-[40px] h-[22px] rounded-full p-[2px] transition-colors shrink-0 cursor-pointer flex items-center"
@@ -120,12 +124,6 @@ function GlassSwitch({
   );
 }
 
-/**
- * Redesigned Settings window — matches Image 2.
- * Frameless rounded frosted glass (backed by native Windows 11 Acrylic),
- * horizontal navigation tabs (NO left sidebar), 2×2 AI provider grid,
- * compact Add Key glass modal, and Model Override bar.
- */
 export function Settings() {
   const [tab, setTab] = useState<Tab>("providers");
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -192,6 +190,16 @@ export function Settings() {
     };
   }, []);
 
+  useEffect(() => {
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setMenuOpen(null);
+      if (!savingKey) setKeyModal(null);
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [savingKey]);
+
   // Close provider overflow menu on outside click.
   useEffect(() => {
     if (!menuOpen) return;
@@ -207,12 +215,13 @@ export function Settings() {
 
   const settingsRevision = useRef(0);
   const save = async (next: AppSettings, msg?: string) => {
-    settingsRevision.current++;
+    const revision = ++settingsRevision.current;
     setSettings(next);
     applyTheme(next.theme);
     setErr(null);
     try {
       await api.saveSettings(next);
+      if (settingsRevision.current === revision) localStorage.setItem("flare-theme", next.theme);
       if (msg) flash(msg);
     } catch (e) {
       setErr(String(e));
@@ -295,7 +304,7 @@ export function Settings() {
 
   if (!settings) {
     return (
-      <div className="w-full h-full ff-glass-settings flex items-center justify-center text-sm" style={{ color: "var(--ff-ink2)" }}>
+      <div className="w-full h-full ff-workspace ff-glass-settings flex items-center justify-center text-sm" style={{ color: "var(--ff-ink2)" }}>
         Loading Settings...
       </div>
     );
@@ -309,7 +318,7 @@ export function Settings() {
     { id: "safety", label: "Safety", icon: Shield },
   ];
 
-  // Free Cloud Pack first (auto-failover ready!), followed by optional premium providers.
+  // Keep the provider order stable when a key is saved.
   const orderedIds = ["gemini", "groq", "openrouter", "nvidia", "openai", "anthropic", "qwen"];
   const orderedKeys = orderedIds
     .map((id) => keys.find((k) => k.id === id))
@@ -323,11 +332,11 @@ export function Settings() {
 
   return (
     <div
-      className="w-full h-full rounded-[12px] overflow-hidden ff-glass-settings flex flex-col relative"
+      className="w-full h-full rounded-[12px] overflow-hidden ff-workspace ff-glass-settings flex flex-col relative"
       style={{ color: "var(--ff-ink)" }}
     >
       {/* Window Header (draggable, native Min/Max/Close controls) */}
-      <header className="drag-region h-[48px] px-5 flex items-center justify-between shrink-0">
+      <header inert={!!keyModal} data-tauri-drag-region className="drag-region h-[48px] px-5 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5">
           <DropMark size={24} />
           <span className="text-[14.5px] font-medium" style={{ color: "var(--ff-ink)" }}>
@@ -370,11 +379,10 @@ export function Settings() {
         </div>
       </header>
 
-      {/* Horizontal Navigation Tabs (NO left sidebar — exact Image 2 layout!) */}
-      <nav
-        className="px-6 flex items-center gap-7 border-b shrink-0"
-        style={{ borderColor: "var(--ff-hairline)" }}
-      >
+      <div inert={!!keyModal} className="flex min-h-0 flex-1">
+      <aside className="ff-rail">
+        <div className="ff-eyebrow">Preferences</div>
+      <nav aria-label="Settings">
         {tabs.map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -382,30 +390,24 @@ export function Settings() {
             <button
               key={item.id}
               type="button"
+              aria-current={active ? "page" : undefined}
               onClick={() => setTab(item.id)}
-              className="relative h-[40px] flex items-center gap-2 text-[13.5px] transition-colors cursor-pointer"
-              style={{
-                color: active ? "var(--ff-ink)" : "var(--ff-ink2)",
-                fontWeight: active ? 500 : 400,
-              }}
+              className="ff-nav-item"
             >
-              <Icon className="w-[15px] h-[15px]" strokeWidth={1.65} />
-              <span>{item.label}</span>
-              <span
-                className="absolute left-0 right-0 bottom-0 h-[2px] rounded-full transition-all duration-200"
-                style={{
-                  background: "var(--ff-canopy)",
-                  opacity: active ? 1 : 0,
-                  transform: active ? "scaleX(1)" : "scaleX(0.4)",
-                }}
-              />
+              <Icon size={17} strokeWidth={1.8} />
+              {item.label}
             </button>
           );
         })}
       </nav>
+        <div className="ff-engine">
+          <span className="ff-state-dot" data-running={snap?.brain.state === "running"} />
+          <span className="capitalize">{snap?.brain.state ?? "Offline"}</span>
+        </div>
+      </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 px-7 py-5 overflow-y-auto flex flex-col">
+      <main key={tab} className="ff-pane min-w-0 flex-1 overflow-y-auto" data-page={tab}>
         {/* Compact onboarding banner if not yet completed */}
         {!settings.onboarding_done && (
           <div
@@ -416,7 +418,7 @@ export function Settings() {
             }}
           >
             <span className="text-[12.5px]" style={{ color: "var(--ff-ink)" }}>
-              Welcome to Flare — add a free cloud key (Gemini, Groq, OpenRouter, or NVIDIA NIM) and launch!
+              Welcome to Flare. Add an API key to get started.
             </span>
             <button
               type="button"
@@ -442,7 +444,6 @@ export function Settings() {
           </div>
         )}
 
-        {/* PROVIDERS PAGE — Exact Image 2 2×2 Card Grid + Model Override */}
         {tab === "providers" && (
           <div className="flex-1 flex flex-col justify-between gap-4">
             <div className="space-y-4">
@@ -452,17 +453,16 @@ export function Settings() {
                     AI providers
                   </h1>
                   <p className="text-[12px] mt-0.5" style={{ color: "var(--ff-ink2)" }}>
-                    Add extra free keys (Groq, OpenRouter, NVIDIA NIM) for automatic quota failover.
+                    Choose a provider and manage your API keys.
                   </p>
                 </div>
                 <div className="flex items-center gap-2 text-[12.5px]" style={{ color: "var(--ff-ink2)" }}>
                   <Lock className="w-3.5 h-3.5" strokeWidth={1.65} />
-                  <span>Stored locally</span>
+                  <span>Local storage</span>
                 </div>
               </div>
 
-              {/* 2×2 Provider Cards */}
-              <div className="grid grid-cols-2 gap-3.5">
+              <div className="ff-providers grid grid-cols-2 gap-3.5">
                 {orderedKeys.map((k) => {
                   const meta = PROVIDER_META[k.id] ?? { name: k.label, models: [] };
                   const cardModels = liveModels[k.id]?.length ? liveModels[k.id] : meta.models;
@@ -490,6 +490,14 @@ export function Settings() {
                   return (
                     <div
                       key={k.id}
+                      data-selected={isActive}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && hasCred && !isActive && (e.key === "Enter" || e.key === " ")) {
+                          e.preventDefault();
+                          void selectProvider(k.id);
+                        }
+                      }}
+                      tabIndex={hasCred && !isActive ? 0 : undefined}
                       onClick={() => {
                         if (hasCred && !isActive) {
                           void selectProvider(k.id);
@@ -500,9 +508,9 @@ export function Settings() {
                       } ${hasCred && !isActive ? "cursor-pointer" : ""}`}
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-start gap-3">
-                          <div className="mt-0.5 shrink-0">
-                            <ProviderLogo id={k.id} size={26} />
+                        <div className="flex items-start gap-3 min-w-0">
+                          <div className="ff-logo-tile shrink-0">
+                            <ProviderLogo id={k.id} size={23} />
                           </div>
                           <div>
                             <div className="flex items-center gap-2">
@@ -529,9 +537,10 @@ export function Settings() {
                         </div>
 
                         {/* Three-dot overflow menu */}
-                        <div className="relative" onMouseDown={(e) => e.stopPropagation()}>
+                        <div className="relative" onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()}>
                           <button
                             type="button"
+                            aria-label={`Options for ${meta.name}`}
                             onClick={() => setMenuOpen(menuOpen === k.id ? null : k.id)}
                             className="w-7 h-7 rounded-md flex items-center justify-center ff-hover transition-colors cursor-pointer"
                             style={{ color: "var(--ff-ink2)" }}
@@ -608,7 +617,7 @@ export function Settings() {
                       <div className="pt-3 flex items-center justify-between gap-2">
                         {isActive && hasCred ? (
                           <>
-                            <div className="relative flex-1 max-w-[245px]">
+                            <div className="relative flex-1 min-w-0 max-w-[245px]">
                               <select
                                 value={settings.model || cardModels[0]?.id || ""}
                                 onChange={(e) => {
@@ -617,6 +626,9 @@ export function Settings() {
                                 }}
                                 className="w-full appearance-none h-[34px] pl-3 pr-8 rounded-lg text-[12.5px] border outline-none cursor-pointer ff-control"
                               >
+                                {settings.model && !cardModels.some((m) => m.id === settings.model) && (
+                                  <option value={settings.model}>{settings.model}</option>
+                                )}
                                 {cardModels.map((m) => (
                                   <option key={m.id} value={m.id}>
                                     {m.label}
@@ -638,7 +650,7 @@ export function Settings() {
                               setKeyInput("");
                               setKeyModal(k.id);
                             }}
-                            className="flex items-center gap-1.5 text-[13px] font-normal hover:opacity-100 opacity-85 transition-opacity cursor-pointer"
+                            className="ff-add-key"
                             style={{ color: "var(--ff-ink)" }}
                           >
                             <Plus className="w-4 h-4" strokeWidth={1.7} />
@@ -652,7 +664,6 @@ export function Settings() {
               </div>
             </div>
 
-            {/* Full-width Model Override row matching Image 2 */}
             <div
               className="rounded-[12px] px-5 h-[54px] flex items-center justify-between gap-4 border"
               style={{
@@ -710,33 +721,31 @@ export function Settings() {
         {tab === "general" && (
           <div className="space-y-4 max-w-[680px]">
             <h1 className="text-[22px] font-medium tracking-[-0.02em]">General</h1>
+            <p className="ff-subtitle">Personalize your workspace and startup preferences.</p>
+
+            <section className="ff-appearance ff-glass-card">
+              <h2>Appearance</h2>
+              <div className="grid grid-cols-3 gap-3">
+                {(["light", "dark", "system"] as ThemeMode[]).map(t => {
+                  const Icon = t === "light" ? Sun : t === "dark" ? Moon : Monitor;
+                  return (
+                    <button key={t} type="button" className="ff-theme" aria-pressed={settings.theme === t}
+                      onClick={() => save({ ...settings, theme: t })}>
+                      <span className={`ff-preview ff-preview-${t}`} aria-hidden="true">
+                        <i /><i /><i />
+                      </span>
+                      <span className="flex items-center justify-center gap-1.5 capitalize">
+                        <Icon size={14} /> {t}
+                        {settings.theme === t && <Check size={14} />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between">
-              <div>
-                <div className="text-[14px] font-medium">Appearance</div>
-                <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
-                  Crisp matte desktop theme — Dark, Light, or System.
-                </div>
-              </div>
-              <div className="flex items-center gap-1 p-1 rounded-lg border" style={{ borderColor: "var(--ff-hairline)", background: "var(--ff-surface-sunken)" }}>
-                {(["dark", "light", "system"] as ThemeMode[]).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => save({ ...settings, theme: t })}
-                    className="px-3 py-1 rounded-md text-[12px] capitalize cursor-pointer transition-colors"
-                    style={{
-                      background: settings.theme === t ? "var(--ff-canopy)" : "transparent",
-                      color: settings.theme === t ? "#FFFFFF" : "var(--ff-ink2)",
-                    }}
-                  >
-                    {t}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between">
+              <span className="ff-setting-icon"><Power size={18} /></span>
               <div>
                 <div className="text-[14px] font-medium">Start on Windows login</div>
                 <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
@@ -744,12 +753,14 @@ export function Settings() {
                 </div>
               </div>
               <GlassSwitch
+                label="Start on Windows login"
                 checked={settings.autostart}
                 onChange={(v) => save({ ...settings, autostart: v }, v ? "Added to startup." : "Removed from startup.")}
               />
             </div>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between">
+              <span className="ff-setting-icon"><Server size={18} /></span>
               <div>
                 <div className="text-[14px] font-medium">Local server URL (Ollama)</div>
                 <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
@@ -771,12 +782,14 @@ export function Settings() {
         {tab === "audio" && (
           <div className="space-y-4 max-w-[680px]">
             <h1 className="text-[22px] font-medium tracking-[-0.02em]">Voice & Audio</h1>
+            <p className="ff-subtitle">Choose how Flare listens and responds.</p>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between gap-4">
+              <span className="ff-setting-icon"><AudioLines size={18} /></span>
               <div>
                 <div className="text-[14px] font-medium">Live voice engine</div>
                 <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
-                  Auto switches to Hands-Free VAD when using NVIDIA NIM, Groq, or OpenRouter.
+                  Auto uses hands-free mode for NVIDIA, Groq and OpenRouter.
                 </div>
               </div>
               <select
@@ -793,6 +806,7 @@ export function Settings() {
             </div>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between gap-4">
+              <span className="ff-setting-icon"><Mic size={18} /></span>
               <span className="text-[14px]">Microphone</span>
               <select
                 value={settings.mic_device || ""}
@@ -805,6 +819,7 @@ export function Settings() {
             </div>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between gap-4">
+              <span className="ff-setting-icon"><Headphones size={18} /></span>
               <span className="text-[14px]">Speaker</span>
               <select
                 value={settings.speaker_device || ""}
@@ -817,13 +832,15 @@ export function Settings() {
             </div>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between">
+              <span className="ff-setting-icon"><Volume2 size={18} /></span>
               <div>
                 <div className="text-[14px] font-medium">Speak replies aloud</div>
                 <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
-                  24 kHz mono PCM16 voice responses during live sessions.
+                  Hear spoken replies during live sessions.
                 </div>
               </div>
               <GlassSwitch
+                label="Speak replies aloud"
                 checked={settings.speak_replies}
                 onChange={(v) => save({ ...settings, speak_replies: v })}
               />
@@ -848,11 +865,13 @@ export function Settings() {
         {tab === "shortcuts" && (
           <div className="space-y-4 max-w-[680px]">
             <h1 className="text-[22px] font-medium tracking-[-0.02em]">Shortcuts</h1>
+            <p className="ff-subtitle">Set your global keyboard shortcuts.</p>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between gap-4">
+              <span className="ff-setting-icon"><Command size={18} /></span>
               <div>
-                <div className="text-[14px] font-medium">Toggle Launcher & Live Voice</div>
-                <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>Global shortcut to summon Flare anywhere.</div>
+                <div className="text-[14px] font-medium">Launcher & live voice</div>
+                <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>Open Flare from any app.</div>
               </div>
               <input
                 type="text"
@@ -864,6 +883,7 @@ export function Settings() {
             </div>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between gap-4">
+              <span className="ff-setting-icon"><Speech size={18} /></span>
               <div>
                 <div className="text-[14px] font-medium">Push-to-Talk (hold)</div>
                 <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>Hold to speak, release to send command.</div>
@@ -881,7 +901,7 @@ export function Settings() {
               className="rounded-[14px] p-4 text-[12.5px] border"
               style={{ background: "rgba(246,183,60,0.08)", borderColor: "rgba(246,183,60,0.28)", color: "var(--ff-hold)" }}
             >
-              <strong>Esc × 2</strong> always stops Flare, continuous scrolling, and releases held keys immediately. (Windows blocks non-elevated hooks while an Administrator window has focus.)
+              <strong>Press Esc twice</strong> to stop Flare and release held keys. This shortcut may be unavailable while an administrator window has focus.
             </div>
           </div>
         )}
@@ -889,9 +909,11 @@ export function Settings() {
         {/* SAFETY TAB */}
         {tab === "safety" && (
           <div className="space-y-4 max-w-[680px]">
-            <h1 className="text-[22px] font-medium tracking-[-0.02em]">Safety & Brain</h1>
+            <h1 className="text-[22px] font-medium tracking-[-0.02em]">Safety & connection</h1>
+            <p className="ff-subtitle">Manage permissions and check the local connection.</p>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between">
+              <span className="ff-setting-icon"><Shield size={18} /></span>
               <div>
                 <div className="text-[14px] font-medium">Allow Drive mode</div>
                 <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
@@ -899,19 +921,22 @@ export function Settings() {
                 </div>
               </div>
               <GlassSwitch
+                label="Allow Drive mode"
                 checked={settings.drive_consent}
                 onChange={(v) => save({ ...settings, drive_consent: v })}
               />
             </div>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between">
+              <span className="ff-setting-icon"><ShieldCheck size={18} /></span>
               <div>
-                <div className="text-[14px] font-medium">Ask before actions (Confirmations)</div>
+                <div className="text-[14px] font-medium">Confirm sensitive actions</div>
                 <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
-                  Show the confirmation pill before Enter, sending, or risky actions. Dangerous shell commands stay blocked either way.
+                  Ask before sending, pressing Enter or taking risky actions. Dangerous shell commands stay blocked.
                 </div>
               </div>
               <GlassSwitch
+                label="Ask before actions"
                 checked={settings.confirmations}
                 onChange={(v) => save({ ...settings, confirmations: v }, v ? "Confirmations enabled." : "Instant execution enabled.")}
               />
@@ -961,6 +986,7 @@ export function Settings() {
           </div>
         )}
       </main>
+      </div>
 
       {/* Compact Glass Modal for Add / Edit API Key */}
       {keyModal && (
@@ -970,6 +996,7 @@ export function Settings() {
           onClick={() => !savingKey && setKeyModal(null)}
         >
           <div
+            role="dialog" aria-modal="true" aria-label="Provider API key"
             className="w-full max-w-[400px] rounded-[18px] p-5 ff-glass-launcher space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -986,7 +1013,7 @@ export function Settings() {
             </div>
 
             <input
-              type="password"
+              aria-label="API key" type="password"
               autoFocus
               value={keyInput}
               onChange={(e) => setKeyInput(e.target.value)}
