@@ -62,7 +62,8 @@ class GeminiLiveBackend:
         *,
         api_key: str | None,
         base_url: str = DEFAULT_BASE_URL,
-        silence_ms: int | None = 300,
+        silence_ms: int | None = 220,
+        end_of_speech_sensitivity: str | None = "END_SENSITIVITY_HIGH",
         proactive_video: bool = False,
         thinking_level: str | None = None,
         media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
@@ -75,6 +76,7 @@ class GeminiLiveBackend:
         self.base_url = base_url
         self.config = LiveSessionConfig(
             input_audio_transcription=True,
+            end_of_speech_sensitivity=end_of_speech_sensitivity,
             silence_duration_ms=silence_ms,
             proactive_video=proactive_video,
             thinking_level=thinking_level,

@@ -673,15 +673,26 @@ impl<T: Transport> Client<T> {
                 // may read interactive non-password controls of the foreground window
                 // for fast 15 ms UIA element grounding.
                 let target_binding = self.binding().or_else(|| self.b.capture.foreground_binding());
-                let (elements, frame) = match (target_binding, self.frames.back().map(|(_, m)| *m)) {
+                let is_fullscreen = self.binding().is_none();
+                let (mut elements, frame) = match (target_binding, self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
                         match self.b.ax.tree(target, m.region, m.frame) {
                             Ok(tree) => (privacy::element_table(&tree, target, m.frame).0, Some(m.frame)),
                             Err(_) => (Vec::new(), Some(m.frame)),
                         }
                     }
+                    (None, Some(m)) if is_fullscreen => (Vec::new(), Some(m.frame)),
                     _ => (Vec::new(), None),
                 };
+                // Full-Screen Drive mode: augment UIA controls with ~80ms local WinRT OCR
+                // text boxes so WhatsApp chats, Chrome web pages, and Electron UIs resolve
+                // locally without a 2.5s cloud vision API roundtrip!
+                if is_fullscreen && let Some(fsize) = frame {
+                    let ocr = self.b.ax.ocr_elements(fsize);
+                    if !ocr.is_empty() {
+                        elements.extend(ocr);
+                    }
+                }
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
                     CaptureScope::FullScreen { .. } => None,

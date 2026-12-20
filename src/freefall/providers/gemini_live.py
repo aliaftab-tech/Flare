@@ -77,6 +77,7 @@ class LiveSessionConfig:
     # Barge-in: START_OF_ACTIVITY_INTERRUPTS cancels generation when user speaks.
     activity_handling: str = "START_OF_ACTIVITY_INTERRUPTS"
     disable_automatic_vad: bool = False
+    end_of_speech_sensitivity: str | None = None
     silence_duration_ms: int | None = None
     prefix_padding_ms: int | None = None
     turn_coverage: str | None = None
@@ -144,6 +145,8 @@ def build_setup_message(
     aad: dict[str, Any] = {}
     if cfg.disable_automatic_vad:
         aad["disabled"] = True
+    if cfg.end_of_speech_sensitivity:
+        aad["endOfSpeechSensitivity"] = cfg.end_of_speech_sensitivity
     if cfg.silence_duration_ms is not None:
         aad["silenceDurationMs"] = int(cfg.silence_duration_ms)
     if cfg.prefix_padding_ms is not None:

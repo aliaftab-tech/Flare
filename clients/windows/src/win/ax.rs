@@ -287,4 +287,8 @@ impl Accessibility for WinAx {
         .map_err(err("act"))?;
         Ok(act.via())
     }
+
+    fn ocr_elements(&mut self, frame: [u32; 2]) -> Vec<AxElement> {
+        super::ocr::recognize_latest(frame)
+    }
 }

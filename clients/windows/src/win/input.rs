@@ -140,16 +140,31 @@ fn glide_ghost_to(tx: f64, ty: f64, will_click: bool) -> Result<(), String> {
     let step_ms = (9.0 / speed).round().clamp(5.0, 14.0) as u64;
     let base_user = monitor::pointer_epoch();
 
+    // Subtle human-like quadratic Bezier arc (like Skydive's organic cursor path
+    // instead of a rigid straight line), proportional to distance and capped at 28px.
+    let dx = tx - sx;
+    let dy = ty - sy;
+    let arc = (dist * 0.07).min(28.0);
+    let (cx, cy) = if dist > 20.0 {
+        // Perpendicular control point slightly curved toward screen center.
+        let nx = -dy / dist;
+        let ny = dx / dist;
+        (sx + dx * 0.5 + nx * arc, sy + dy * 0.5 + ny * arc)
+    } else {
+        (sx + dx * 0.5, sy + dy * 0.5)
+    };
+
     for i in 1..=steps {
         if base_user != u64::MAX && monitor::pointer_epoch() != base_user {
             return Err("interrupted: user took over the mouse".into());
         }
         let t = (i as f64) / (steps as f64);
-        // Cubic ease-out with subtle deceleration landing (1 - (1 - t)^3).
+        // Smooth cubic ease-out landing (1 - (1 - t)^3) along the Bezier curve.
         let inv = 1.0 - t;
-        let eased = 1.0 - inv * inv * inv;
-        let px = sx + (tx - sx) * eased;
-        let py = sy + (ty - sy) * eased;
+        let u = 1.0 - inv * inv * inv;
+        let inv_u = 1.0 - u;
+        let px = inv_u * inv_u * sx + 2.0 * inv_u * u * cx + u * u * tx;
+        let py = inv_u * inv_u * sy + 2.0 * inv_u * u * cy + u * u * ty;
         notify_ai_pointer(px.round() as i32, py.round() as i32, false);
         if i < steps {
             std::thread::sleep(Duration::from_millis(step_ms));

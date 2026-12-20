@@ -401,6 +401,11 @@ impl WinCapture {
             .map(|v| v.clamp(640, frame::MAX_EDGE))
             .unwrap_or(frame::MAX_EDGE);
         let img = frame::fit(img, max_edge);
+        if owner.is_none() {
+            super::ocr::record_fullscreen_bgra(img.width, img.height, &img.data);
+        } else {
+            super::ocr::clear();
+        }
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,

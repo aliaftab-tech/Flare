@@ -53,6 +53,12 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Optional local on-screen OCR text elements in frame pixel coordinates
+    /// (used ONLY in Full-Screen mode to resolve web/Electron/WhatsApp text in
+    /// ~80ms without a cloud vision API roundtrip). Default: empty.
+    fn ocr_elements(&mut self, _frame: [u32; 2]) -> Vec<AxElement> {
+        Vec::new()
+    }
 }
 
 pub trait Input {
