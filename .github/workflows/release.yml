@@ -1,0 +1,32 @@
+name: Build Flare installer
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  msi:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and smoke test the Windows MSI
+        shell: pwsh
+        run: |
+          ./clients/windows/packaging/build-msi.ps1 -HostPython python
+          $msi = Get-ChildItem clients/windows/packaging/out/Freefall-*-x64.msi
+          ./clients/windows/packaging/check-msi.ps1 -Msi $msi.FullName
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+        working-directory: clients/windows-app
+      - run: ./clients/windows-app/packaging/build-desktop-installer.ps1 -HostPython python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Flare-Windows-x64
+          path: |
+            clients/target/release/bundle/nsis/*-setup.exe
+            clients/target/release/bundle/nsis/SHA256SUMS.txt
+          if-no-files-found: error

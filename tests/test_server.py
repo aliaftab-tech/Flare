@@ -96,7 +96,7 @@ def test_streaming_and_audio(monkeypatch):
             await ready.wait()
             yield 'done "ok"'
 
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
+    monkeypatch.setattr("freefall.server.session.get_provider_with_fallbacks", lambda *_: Planner())
 
     async def run():
         async with client() as (ws, s):
@@ -214,7 +214,7 @@ def test_drive_consent_omitted_from_planner_hints():
 
 def test_stale_replans(monkeypatch):
     planner = FakeProvider(script=["click 2 3\npress space\n", 'done "new"'])
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+    monkeypatch.setattr("freefall.server.session.get_provider_with_fallbacks", lambda *_: planner)
 
     async def run():
         async with client() as (ws, s):
@@ -454,7 +454,7 @@ def test_confirmation_approval_and_task_events(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     # A background task needs a non-scripted planner (fake: runs in dry-run only),
     # so stand one in under a real-looking spec.
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider())
+    monkeypatch.setattr("freefall.server.session.get_provider_with_fallbacks", lambda *_: FakeProvider())
     monkeypatch.setenv(
         "OPENROUTER_API_KEY", "test-key"
     )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
@@ -642,5 +642,20 @@ def test_session_create_rejects_malformed_displays(display):
                 await session.create({"modes": ["dry-run"], "displays": [display]})
         finally:
             await session.close()
+
+    asyncio.run(run())
+
+
+def test_continuous_scroll_requires_drive_and_stops_on_revocation():
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="continuous scroll")
+            error = await until(ws, "error", code="instant")
+            assert "Drive mode" in error["message"]
+        async with client("drive", drive_consent=True) as (ws, s):
+            await send(ws, "input.text.append", text="continuous scroll up 0.5x")
+            await until(ws, "computer.scroll.continuous", active=True, direction="up", speed=0.5)
+            await send(ws, "client.state", drive_consent=False)
+            await until(ws, "computer.scroll.continuous", active=False)
 
     asyncio.run(run())

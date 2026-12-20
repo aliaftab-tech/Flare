@@ -394,7 +394,6 @@ fn run_loop(
     let active_frame_interval = Duration::from_millis(220);
     let live_idle_frame_interval = Duration::from_millis(850);
     let mut post_action_capture_at: Option<Instant> = None;
-    let mut ai_cursor_until: Option<Instant> = None;
     // 60 Hz continuous smooth scrolling state: (direction: -1 down / +1 up, speed multiplier,
     // fractional accumulator, last tick instant, baseline user_input_count for instant stop).
     let mut continuous_scroll: Option<(i8, f64, f64, Instant, u64)> = None;
@@ -706,7 +705,6 @@ fn run_loop(
                     vad_preroll.clear();
                     task_active = false;
                     post_action_capture_at = None;
-                    ai_cursor_until = None;
                     continuous_scroll = None;
                     _mic = None;
                     if let Some(sp) = &speaker {
@@ -757,22 +755,6 @@ fn run_loop(
                     return Ok(());
                 }
             }
-        }
-
-        // Auto-hide the AI mascot cursor cleanly once the AI stops moving/clicking.
-        if let Some(deadline) = ai_cursor_until
-            && Instant::now() >= deadline
-        {
-            ai_cursor_until = None;
-            let _ = app.emit(
-                "freefall:cursor",
-                AiCursorEvent {
-                    x: -100,
-                    y: -100,
-                    clicking: false,
-                    active: false,
-                },
-            );
         }
 
         // Immediate post-action screenshot so brain `_settle()` wakes in ~80 ms
@@ -1058,7 +1040,6 @@ fn run_loop(
                         vad_preroll.clear();
                         task_active = false;
                         post_action_capture_at = None;
-                        ai_cursor_until = None;
                         continuous_scroll = None;
                         _mic = None;
                         if let Some(sp) = &speaker {
@@ -1086,7 +1067,6 @@ fn run_loop(
                     }
                     SessionEvent::PointerTarget { x, y, clicking } => {
                         ensure_overlay_visible(&app);
-                        ai_cursor_until = Some(Instant::now() + Duration::from_millis(2200));
                         let _ = app.emit(
                             "freefall:cursor",
                             AiCursorEvent {

@@ -1346,6 +1346,16 @@ class Session:
         p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
+    def can_scroll_continuously(self):
+        return (
+            self.mode == "drive"
+            and self.consent
+            and self.capture_mode == "screen"
+            and not self.target_app
+            and not self.stopping
+            and not self.guard_tripped()
+        )
+
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
@@ -1354,6 +1364,8 @@ class Session:
         try:
             if intent.kind == "scroll_continuous":
                 active = intent.text != "stop"
+                if active and not self.can_scroll_continuously():
+                    raise instant.InstantError("Continuous scrolling requires full-screen Drive mode with consent.")
                 await self.emit(
                     "computer.scroll.continuous",
                     active=active,
