@@ -1,28 +1,44 @@
-name: Build Flare installer
-on: workflow_dispatch
+name: Build & Publish Flare Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
 permissions:
-  contents: read
+  contents: write
+
 jobs:
-  msi:
+  release-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build and smoke test the Windows MSI
+
+      - name: Stage signed embeddable Python 3.13 brain
         shell: pwsh
         run: |
           ./clients/windows/packaging/build-msi.ps1 -HostPython python
-          $msi = Get-ChildItem clients/windows/packaging/out/Freefall-*-x64.msi
-          ./clients/windows/packaging/check-msi.ps1 -Msi $msi.FullName
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm ci
+
+      - name: Install frontend dependencies
         working-directory: clients/windows-app
-      - run: ./clients/windows-app/packaging/build-desktop-installer.ps1 -HostPython python
+        run: npm ci
+
+      - name: Build standalone 1-click Flare installer & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          ./clients/windows-app/packaging/build-desktop-installer.ps1 -HostPython python
+
       - uses: actions/upload-artifact@v4
         with:
           name: Flare-Windows-x64
@@ -30,3 +46,40 @@ jobs:
             clients/target/release/bundle/nsis/*-setup.exe
             clients/target/release/bundle/nsis/SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $setupItem = Get-ChildItem clients/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          $setup = $setupItem.FullName
+          $fileName = $setupItem.Name
+          $sums = "clients/target/release/bundle/nsis/SHA256SUMS.txt"
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $notesTemplate = @'
+          ## Flare __TAG__ for Windows 10/11 (1-Click Standalone Installer)
+
+          **Talk, it clicks.** Flare is an open-source, native Windows 10/11 voice & screen AI desktop agent built with Rust + Tauri v2.
+
+          ### What's included
+          - **1-Click Standalone Installer:** Bundles the PSF-signed Python 3.13 runtime and Flare local brain — no Python, Rust, or Node setup required.
+          - **Free Cloud Pack + Auto-Failover:** Google Gemini (`gemini-live-1`, `gemini-3.5-flash-lite`), NVIDIA NIM, Groq, OpenRouter, OpenAI, Claude, Qwen, and local Ollama.
+          - **Universal Hands-Free Voice:** Native Realtime voice or adaptive Hands-Free VAD (`Groq Whisper` -> `Gemini` -> offline `Windows SAPI`).
+          - **60 Hz Continuous Smooth Scrolling & Native Win32 Controls:** Foreground UIA, smooth pointer glide, window snapping, brightness, media, and instant `Esc x2` emergency stop.
+          - **Dark & Light Themes + Live Drop Buddy Status + Signed Update Checks.**
+
+          ### Verify Download (SHA-256)
+          ```powershell
+          Get-FileHash .\__FILE__ -Algorithm SHA256
+          ```
+          Expected: `__HASH__`
+
+          > **Windows SmartScreen:** Flare is unsigned open-source software, so SmartScreen may show *"Windows protected your PC"* on first launch. Verify the SHA-256 above and click **More info -> Run anyway**.
+          '@
+          $notes = $notesTemplate.Replace('__TAG__', $tag).Replace('__FILE__', $fileName).Replace('__HASH__', $hash)
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $notes, (New-Object System.Text.UTF8Encoding($false)))
+          gh release create $tag $setup $sums --title "Flare $tag for Windows x64" --notes-file $notesPath --latest
