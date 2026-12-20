@@ -1,32 +1,43 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-export function UpdateNotice() {
+export function UpdateNotice({ showStatus = false }: { showStatus?: boolean }) {
   const [version, setVersion] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [checkedOnce, setCheckedOnce] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
 
-  useEffect(() => {
-    let disposed = false;
-    async function check() {
-      try {
-        const next = await invoke<string>("desktop_update", { version: null });
-        if (!disposed) setVersion(next);
-      } catch {
-        // Offline checks should never interrupt a voice session.
+  async function runCheck(disposedRef?: { current: boolean }) {
+    setChecking(true);
+    try {
+      const next = await invoke<string>("desktop_update", { version: null });
+      if (!disposedRef?.current) {
+        setVersion(next);
+        setCheckedOnce(true);
       }
+    } catch {
+      // Offline checks should never interrupt a voice session.
+      if (!disposedRef?.current) setCheckedOnce(true);
+    } finally {
+      if (!disposedRef?.current) setChecking(false);
     }
-    const initial = setTimeout(check, 2500);
-    const interval = setInterval(check, 6 * 3600_000);
+  }
+
+  useEffect(() => {
+    const disposed = { current: false };
+    const initial = setTimeout(() => { void runCheck(disposed); }, showStatus ? 300 : 2500);
+    const interval = setInterval(() => { void runCheck(disposed); }, 6 * 3600_000);
     return () => {
-      disposed = true;
+      disposed.current = true;
       clearTimeout(initial);
       clearInterval(interval);
     };
-  }, []);
+  }, [showStatus]);
 
   async function install() {
     setBusy(true);
+    setFailed(false);
     try {
       if (await invoke<string>("desktop_update", { version }) !== "ready") {
         throw new Error("Release changed");
@@ -37,7 +48,24 @@ export function UpdateNotice() {
     }
   }
 
-  if (!version) return null;
+  if (!version) {
+    if (!showStatus) return null;
+    return (
+      <button
+        type="button"
+        disabled={checking}
+        onClick={() => { void runCheck(); }}
+        className="no-drag px-3 h-[30px] rounded-lg text-[12px] font-medium border cursor-pointer disabled:opacity-60"
+        style={{
+          background: "var(--ff-surface-sunken)",
+          borderColor: "var(--ff-hairline)",
+          color: "var(--ff-ink2)",
+        }}
+      >
+        {checking ? "Checking…" : checkedOnce ? "Up to date · Check" : "Check now"}
+      </button>
+    );
+  }
   return (
     <button type="button" disabled={busy} onClick={install}
       title={failed ? "Check your connection and retry, or restart Flare to check again" : "Save your work first. Flare will restart."}

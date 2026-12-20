@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { DropMark } from "../components/DropBuddy";
 import { ProviderLogo } from "../components/ProviderLogos";
+import { UpdateNotice } from "../components/UpdateNotice";
 import {
   api,
   applyTheme,
@@ -797,6 +798,17 @@ export function Settings() {
                 checked={settings.autostart}
                 onChange={(v) => save({ ...settings, autostart: v }, v ? "Added to startup." : "Removed from startup.")}
               />
+            </div>
+
+            <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between gap-4">
+              <span className="ff-setting-icon"><RefreshCw size={18} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[14px] font-medium">Automatic updates</div>
+                <div className="text-[12px]" style={{ color: "var(--ff-ink2)" }}>
+                  Checks GitHub Releases with SHA-256 verification and updates in one click.
+                </div>
+              </div>
+              <UpdateNotice showStatus />
             </div>
 
             <div className="ff-glass-card rounded-[14px] p-4 flex items-center justify-between">
