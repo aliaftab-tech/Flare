@@ -549,7 +549,8 @@ class LiveAgent:
                 # waiting 1.5s for the cloud model's tool_call roundtrip!
                 req = instant.match(self.user_text, platform=getattr(s, "platform", None))
                 fast_keys = {("control", "t"), ("control", "w"), ("cmd", "down"), ("cmd", "up")}
-                if req and (
+                is_video_feed = req is not None and req.kind == "open" and req.text in instant.VIDEO_FEEDS.values()
+                if req and not is_video_feed and (
                     req.kind in {"open", "scroll_continuous"}
                     or (req.kind == "press" and req.keys in fast_keys)
                 ):
