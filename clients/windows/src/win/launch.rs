@@ -11,15 +11,29 @@
 //! 5. Microsoft Store / UWP `Get-StartApps` fallback via env var (zero injection)
 //!    launching `explorer.exe shell:AppsFolder\<AppID>`.
 
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
-    ShowWindow,
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SW_SHOWNORMAL,
+    SetForegroundWindow, ShowWindow,
 };
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
 
 use super::probe;
 use crate::winlist;
@@ -34,6 +48,26 @@ fn normalize(s: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect()
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Native Win32 `ShellExecuteW("open", target)` — reliably opens URLs with query
+/// strings (`https://www.google.com/search?q=...`), protocol URIs (`whatsapp:`),
+/// and `.lnk` shortcuts in the user's default app without ever falling back to
+/// File Explorer (`Documents`), and with zero shell command injection.
+fn shell_open(arg: &str) -> Result<(), String> {
+    let op = to_wide("open");
+    let file = to_wide(arg);
+    // SAFETY: NUL-terminated UTF-16 strings; ShellExecuteW returns > 32 on success.
+    let rc = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL.0) };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("open: ShellExecuteW failed (code {rc})"))
+    }
 }
 
 fn spawn_explorer(arg: &str) -> Result<(), String> {
@@ -199,7 +233,7 @@ fn launch_known_alias(key: &str) -> Option<Result<String, String>> {
         _ => None,
     };
     if let Some((scheme, label)) = uri {
-        return Some(spawn_explorer(scheme).map(|()| label.to_string()));
+        return Some(shell_open(scheme).map(|()| label.to_string()));
     }
 
     let sys_exe = match key {
@@ -407,10 +441,11 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
         return Ok(name.to_string());
     }
 
-    // 1. Safe URLs (`https://`, `http://`, `mailto:`).
+    // 1. Safe URLs (`https://`, `http://`, `mailto:`) via native ShellExecuteW
+    //    (unlike `explorer.exe`, ShellExecuteW handles `?q=...&...` query strings cleanly!).
     let low = name.to_ascii_lowercase();
     if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") {
-        spawn_explorer(name)?;
+        shell_open(name)?;
         return Ok(name.to_string());
     }
 
@@ -446,7 +481,7 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
 
     // 5. Fast Start Menu `.lnk` shortcut match (~15 ms pure Rust!).
     if let Some(lnk) = find_start_menu_shortcut(&key) {
-        spawn_explorer(&lnk.to_string_lossy())?;
+        shell_open(&lnk.to_string_lossy())?;
         return Ok(name.to_string());
     }
 

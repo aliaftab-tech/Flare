@@ -134,8 +134,8 @@ _GLOBAL_INSTANT_KEYS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(?:(?:video\s+)?(?:pause|play)(?:\s+(?:karo|kro|kr|krdo|kardo))?|video\s+(?:roko|chalao))$", re.I), "play_pause"),
     (re.compile(r"^(?:next\s+(?:song|track)|agla\s+(?:gana|song))$", re.I), "media_next"),
     (re.compile(r"^(?:(?:previous|prev)\s+(?:song|track)|pichla\s+(?:gana|song))$", re.I), "media_prev"),
-    (re.compile(r"^(?:maximize(?:\s+(?:window|karo|kro|kr|krdo|kardo))?|window\s+(?:badi|full)\s+(?:karo|kro|kr))$", re.I), "maximize"),
-    (re.compile(r"^(?:minimize(?:\s+(?:window|karo|kro|kr|krdo|kardo))?|window\s+(?:choti|minimize)\s+(?:karo|kro|kr))$", re.I), "minimize"),
+    (re.compile(r"^(?:maximize(?:\s+(?:window|it|this|karo|kro|kr|krdo|kardo))?|window\s+(?:badi|full)\s+(?:karo|kro|kr))$", re.I), "maximize"),
+    (re.compile(r"^(?:minimize(?:\s+(?:window|it|this|karo|kro|kr|krdo|kardo|[\w.-]{2,24}))?|window\s+(?:choti|minimize)\s+(?:karo|kro|kr))$", re.I), "minimize"),
     (re.compile(r"^(?:snap\s+left|left\s+snap|window\s+left(?:\s+(?:side|karo|kr))?)$", re.I), "snap_left"),
     (re.compile(r"^(?:snap\s+right|right\s+snap|window\s+right(?:\s+(?:side|karo|kr))?)$", re.I), "snap_right"),
     (re.compile(r"^(?:show\s+desktop|desktop\s+(?:dikhao|pe\s+jao))$", re.I), "show_desktop"),
@@ -453,7 +453,7 @@ def match(
         mod = "cmd" if mac else "control"
         for rx, action in _GLOBAL_INSTANT_KEYS:
             if rx.match(low):
-                if action in ("new_tab", "close_tab") and app is not None and not _is_browser(app):
+                if action in ("new_tab", "close_tab") and app is not None and not is_browser(app):
                     continue
                 key_map = {
                     "new_tab": (mod, "t"),

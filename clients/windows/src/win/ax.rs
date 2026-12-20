@@ -48,9 +48,11 @@ const _: () = {
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
 };
 
-/// Bounds of one read, so a huge Electron/Chrome app stays under ~20ms.
-const MAX_NODES: usize = 650;
-const MAX_DEPTH: usize = 18;
+/// Bounds of one read, so a huge Electron/Chrome/WhatsApp app stays under ~20ms.
+const MAX_NODES: usize = 420;
+const MAX_DEPTH: usize = 14;
+/// Cap live cross-process `ValuePattern` reads on huge trees so UIA never stalls.
+const MAX_VALUE_PROBE_NODES: usize = 80;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -133,7 +135,8 @@ impl WinAx {
                 ..Default::default()
             };
             self.store.push(e.clone());
-            if uia::reads_value(control_type, is_password, under_password)
+            if self.store.len() <= MAX_VALUE_PROBE_NODES
+                && uia::reads_value(control_type, is_password, under_password)
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 && let Ok(v) = p.CurrentValue()
             {

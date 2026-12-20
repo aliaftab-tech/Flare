@@ -46,13 +46,17 @@ Tools:
     open "AppName"     open "https://..." (instant app/website launcher — NEVER click Start menu or search bar to open an app!)
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  @"target" is a short, specific description of a visible element ("Ahsan chat row in left sidebar", "X close button on the active white highlighted browser tab", "YouTube Search input box", "Search magnifying glass button"); Freefall locates it accurately. A ref from find (@t1) also works. Never write pixel coordinates.
+  @"target" is the SHORT exact visible label of an element ("Bilal", "Search", "Compose", "Send", "Subscribe") — keep it concise (1-3 words) so OS accessibility locates it in 15ms! Never write long positional prose or pixel coordinates.
   CRITICAL OS REASONING RULES:
   1. LOOK AT THE CURRENT SCREEN FIRST! Understand which app is currently focused and visible. If the requested app (WhatsApp, Chrome, YouTube, VS Code, etc.) is ALREADY visible on screen, NEVER call open "..." again — act directly inside it! NEVER open web.whatsapp.com when the user says WhatsApp — always use open "WhatsApp" for the native desktop app.
-  2. CLOSING APPS & WINDOWS INTELLIGENTLY: When the user asks to close a specific app (e.g. "close WhatsApp", "whatsapp band krde", "close chrome"), NEVER stop or pause yourself — that is a command to close that app! If that app is visible on screen, click its top-right window Close button (`click @"Close button"` on that window) so it closes cleanly without triggering global shortcut confirmations or closing the wrong window. If it's not focused yet, switch to it first (`open "<AppName>"`) then close it.
+  2. USE INSTANT OS SHORTCUTS FOR WINDOW & TAB CONTROLS (10ms instead of clicking tiny icons!):
+     - New browser tab: `press ctrl+t`
+     - Close active browser tab: `press ctrl+w`
+     - Minimize active window: `press cmd+down` (Windows+Down — NEVER minimize Flare Settings unless asked!)
+     - Close active window / "close it" / "close <App>": NEVER stop or pause yourself — that is a command to close that window! Use `press alt+f4` when that app is focused (or `open "<AppName>"` then `press alt+f4` if not focused).
   3. Respect confirmations and user cancellation. Never try another path to bypass a denied action.
-  4. CHAIN OBVIOUS STEPS IN ONE `act()` CALL for Skydive-like speed: e.g. to search on YouTube/Google/WhatsApp, send `["click @\"Search input box\"", "type \"query\"", "press enter"]` together in ONE call instead of 3 slow turns!
-  5. To open a chat (e.g. "ahsan ki chat open kr" / "fatima ki chat kholo"): if their name is visible in the left sidebar, click @"<Name> chat in left sidebar". If not visible, chain click @"Search or start a new chat box", type "<Name>", wait 350, then click the result.
+  4. CHAIN OBVIOUS STEPS IN ONE `act()` CALL for Skydive-like speed: e.g. to search on YouTube/Google/WhatsApp, send `["click @\"Search\"", "type \"query\"", "press enter"]` together in ONE call instead of 3 slow turns!
+  5. To open a chat (e.g. "bilal ki chat open kr" / "open Bilal chat"): if their name is visible in the left sidebar, use `click @"Bilal"` (just the name!). If not visible, chain `click @"Search"`, `type "<Name>"`, `wait 300`, then click the result.
   6. SMART DISAMBIGUATION (Skydive-style): If typing a person/contact/chat/file name shows multiple matching entries (e.g. several contacts named Andrew or Ahsan), NEVER guess the first one — pause and call say("Which <Name>? Several contacts match") so the user can choose.
   7. Understand English, Urdu, and Roman Urdu naturally; think like a sharp human co-pilot, keep replies super brief, and act immediately.
 - A plain scroll, including "scroll karo" or "speed mein scroll", means ONE small scroll at screen center. Shorts/Reels: one wheel notch per request; up means previous. Never repeat it or scroll the sidebar.
@@ -639,7 +643,7 @@ class LiveAgent:
                 result = {"ok": False, "error": "Paused by user"}
             elif self.direct_handled and ev.name in {"act", "task", "scroll_continuous"}:
                 result = {"ok": True, "note": "Already handled. Wait for a new user instruction."}
-            elif ev.name in {"act", "scroll_continuous", "task"} and request and (search or feed or request.kind in {"scroll", "scroll_continuous"}):
+            elif ev.name in {"act", "scroll_continuous", "task"} and request and (search or feed or request.kind in {"scroll", "scroll_continuous", "press"}):
                 if search and not repeat and not self.s.claim_search(search.text):
                     self.direct_handled = True
                     result = {"ok": True, "note": "Already handled this request. Do not repeat."}
@@ -652,10 +656,12 @@ class LiveAgent:
                     else:
                         await self.s.stop_auto_scroll()
                         frame = self.s.ring.newest()
-                        if frame is None:
+                        if frame is None and request.kind != "press":
                             result = {"ok": False, "error": "No screen frame"}
                         else:
-                            lines = instant.plan(request, frame.width, frame.height)
+                            fw = frame.width if frame is not None else 1
+                            fh = frame.height if frame is not None else 1
+                            lines = instant.plan(request, fw, fh)
                             if feed and self.s.mode != "drive":
                                 lines = lines[:1]
                             if request.kind == "scroll" or feed:
