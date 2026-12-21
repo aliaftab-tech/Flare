@@ -23,7 +23,7 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
+    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
 };
 use windows::core::PCWSTR;
@@ -201,7 +201,29 @@ fn adjust_brightness(delta: i32) -> Result<String, String> {
         .map_err(|e| format!("open: brightness adjust failed: {e}"))
 }
 
+fn minimize_foreground() -> Result<String, String> {
+    // SAFETY: GetForegroundWindow + ShowWindow(SW_MINIMIZE) on the active non-Flare window.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return Err("minimize: no active window".into());
+        }
+        let (pid, _) = probe::owner_of(fg);
+        if let Some(path) = probe::image_path(pid) {
+            let low = path.to_ascii_lowercase();
+            if low.ends_with("freefall-desktop.exe") || low.ends_with("flare.exe") {
+                return Ok("Skipped Flare window".to_string());
+            }
+        }
+        let _ = ShowWindow(fg, SW_MINIMIZE);
+    }
+    Ok("Minimized".to_string())
+}
+
 fn launch_known_alias(key: &str) -> Option<Result<String, String>> {
+    if key == "minimize" || key == "minimizewindow" {
+        return Some(minimize_foreground());
+    }
     if key == "brightnessup" {
         return Some(adjust_brightness(15));
     }

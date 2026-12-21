@@ -100,7 +100,7 @@ _CONT_SCROLL_STOP = re.compile(
 _SCROLL_WORDS = frozenset(
     "start scroll scrolling continuous continuously continious lagatar keep auto auto-scroll "
     "up down upar ooper neeche niche slow fast smooth tez ahista halka speed ki m me mein at "
-    "karo kro kr krdo kardo x ×".split()
+    "kar karo kro kr krdo kardo please youtube page screen se pe par x ×".split()
 )
 _CONT_SCROLL = re.compile(
     r"\b(?:continuous(?:ly)?|continious|lagatar)\b.*\bscroll(?:ing)?\b|\b(?:keep scrolling|auto[ -]scroll)\b"
@@ -128,7 +128,6 @@ _GLOBAL_INSTANT_KEYS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(?:next\s+(?:song|track)|agla\s+(?:gana|song))$", re.I), "media_next"),
     (re.compile(r"^(?:(?:previous|prev)\s+(?:song|track)|pichla\s+(?:gana|song))$", re.I), "media_prev"),
     (re.compile(r"^(?:maximize(?:\s+(?:window|it|this|karo|kro|kr|krdo|kardo))?|window\s+(?:badi|full)\s+(?:karo|kro|kr))$", re.I), "maximize"),
-    (re.compile(r"^(?:minimize(?:\s+(?:window|it|this|karo|kro|kr|krdo|kardo|[\w.-]{2,24}))?|window\s+(?:choti|minimize)\s+(?:karo|kro|kr))$", re.I), "minimize"),
     (re.compile(r"^(?:snap\s+left|left\s+snap|window\s+left(?:\s+(?:side|karo|kr))?)$", re.I), "snap_left"),
     (re.compile(r"^(?:snap\s+right|right\s+snap|window\s+right(?:\s+(?:side|karo|kr))?)$", re.I), "snap_right"),
     (re.compile(r"^(?:show\s+desktop|desktop\s+(?:dikhao|pe\s+jao))$", re.I), "show_desktop"),
@@ -139,6 +138,7 @@ _GLOBAL_INSTANT_OPEN: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(?:(?:open\s+)?wi-?fi(?:\s+settings)?(?:\s+(?:kholo|open\s+kr))?)$", re.I), "wifi"),
     (re.compile(r"^(?:(?:open\s+)?bluetooth(?:\s+settings)?(?:\s+(?:kholo|open\s+kr))?)$", re.I), "bluetooth"),
     (re.compile(r"^(?:(?:take\s+a?\s*)?screenshot(?:\s+(?:lo|le|lelo|karo|kr))?)$", re.I), "screenshot"),
+    (re.compile(r"^(?:minimize(?:\s+(?:window|it|this|kar|karo|kro|kr|krdo|kardo|kar\s+de|kr\s+de|[\w.-]{2,24}(?:\s+ko)?))?|minimize\s+kar\s*(?:de|do)\s+[\w.-]{2,24}(?:\s+ko)?|window\s+(?:choti|minimize)\s+(?:kar|karo|kro|kr))$", re.I), "minimize"),
 ]
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")

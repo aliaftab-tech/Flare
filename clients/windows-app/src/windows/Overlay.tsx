@@ -115,16 +115,32 @@ export function Overlay() {
       }, holdMs);
     });
 
-    // Skydive-style persistent Ghost Cursor with unobtrusive idle parking:
-    // stays visibly alive while Flare is active, and 650ms after finishing an
-    // action smoothly glides aside to a clean upper-right resting spot so the
-    // clicked content stays 100% unobstructed. Hides only when session stops.
+    // Skydive-style organic human cursor rest: 700ms after finishing an action,
+    // drift a natural varied distance (110-185px) away from the clicked target
+    // into open neutral screen space (NEVER returning to one robotic corner and
+    // NEVER sitting on top of app toolbars/buttons like YouTube Create/Bell!).
+    let restStep = 0;
     const enterRest = () => {
       lastClickRef.current = false;
       setResting(true);
-      const parkX = Math.round(window.innerWidth * 0.88);
-      const parkY = Math.round(Math.max(88, window.innerHeight * 0.14));
-      targetRef.current = { x: parkX, y: parkY };
+      const curX = targetRef.current.x;
+      const curY = targetRef.current.y;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      // Pick a varied organic direction away from screen edges and top toolbars
+      const angles = [0.65, 2.35, -0.75, 1.35, 2.75, -2.25, 0.25, 1.95];
+      const baseAngle = angles[restStep++ % angles.length] + (Math.random() - 0.5) * 0.45;
+      const dist = 115 + Math.random() * 75;
+      let rx = curX + Math.cos(baseAngle) * dist;
+      let ry = curY + Math.sin(baseAngle) * dist;
+      // Keep strictly inside the neutral mid-screen safe band (never top toolbar!)
+      const minX = Math.round(w * 0.18);
+      const maxX = Math.round(w * 0.80);
+      const minY = Math.round(Math.max(150, h * 0.26));
+      const maxY = Math.round(h * 0.76);
+      rx = Math.max(minX, Math.min(maxX, rx));
+      ry = Math.max(minY, Math.min(maxY, ry));
+      targetRef.current = { x: Math.round(rx), y: Math.round(ry) };
     };
 
     const unCursor = api.onCursor((cur) => {
@@ -138,7 +154,7 @@ export function Overlay() {
         return;
       }
       setResting(false);
-      idleTimer = window.setTimeout(enterRest, 650);
+      idleTimer = window.setTimeout(enterRest, 700);
       const dpr = window.devicePixelRatio || 1;
       const lx = Math.max(0, Math.min(window.innerWidth - 4, cur.x / dpr));
       const ly = Math.max(0, Math.min(window.innerHeight - 4, cur.y / dpr));

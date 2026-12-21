@@ -678,8 +678,8 @@ class LiveAgent:
                     else:
                         lines = instant.plan(request, frame.width, frame.height)
                         result = await self._run_act(lines, local_center=True)
-            elif ev.name == "scroll_continuous" and ev.args.get("active") is not False:
-                result = {"ok": False, "error": "Explicit continuous scroll request required."}
+            elif ev.name == "scroll_continuous":
+                result = await handler(**ev.args)
             elif ev.name in {"act", "task"}:
                 # Retries can have fresh call IDs. Reserve before awaiting execution.
                 args = ev.args

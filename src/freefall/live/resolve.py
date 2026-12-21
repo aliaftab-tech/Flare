@@ -13,6 +13,7 @@ target and this module finds it.
 from __future__ import annotations
 
 import asyncio
+from difflib import SequenceMatcher
 import re
 import time
 from dataclasses import dataclass
@@ -215,10 +216,16 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
         def _matches(w: str) -> bool:
             alts = SYNONYMS.get(w)
             pool = ({w} | alts) if alts else {w}
-            return any(
-                p in cw or any(x.startswith(p) or p.startswith(x) for x in cw if len(x) > 2)
-                for p in pool
-            )
+            for p in pool:
+                if p in cw or any(x.startswith(p) or p.startswith(x) for x in cw if len(x) > 2):
+                    return True
+                # Phonetic / 1-2 char typo tolerance (e.g. "ehsan" -> "ahsan", "belal" -> "bilal")
+                if len(p) >= 4 and any(
+                    len(x) >= 4 and abs(len(x) - len(p)) <= 2 and SequenceMatcher(None, p, x).ratio() >= 0.78
+                    for x in cw
+                ):
+                    return True
+            return False
 
         hit = sum(1 for w in target_words if _matches(w))
         s = hit / len(target_words)
