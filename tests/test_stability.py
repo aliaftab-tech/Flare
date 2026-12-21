@@ -1,4 +1,5 @@
-"""Offline checks for Skydive-grade intelligence, voice safety, and grounding."""
+"""Offline checks for generic tool execution, message-send confirmation,
+voice interruption safety, and stale-frame protection."""
 import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -100,31 +101,56 @@ def windows_agent():
     session.platform = "windows"
     session.mode = "drive"
     session.emit = AsyncMock()
-    session.ring.push(Frame(b"before", 800, 600, 0))
+    session.ring.push(Frame(b"before", 800, 600, 0, seq=1))
     session.live_act = AsyncMock(return_value=["scroll 400 300 0 120 (ok)"])
     agent = LiveAgent(session, FakeLiveBackend(), None, AsyncMock())
     agent._reply = AsyncMock()
     return session, agent
 
 
-def test_local_scroll_checks_screen_but_never_replays():
+def test_generic_tools_execute_and_confirm_message_sends():
     async def run():
         session, agent = windows_agent()
-        event = LiveEvent("tool_call", name="act", args={"lines": ["scroll 5 2 0 500"]})
-        task = asyncio.create_task(agent._tool(event, "scroll"))
-        await asyncio.sleep(0.02)
-        assert not task.done()
-        session.ring.push(Frame(b"old", 800, 600, session.clock.now(), changed=False))
-        await asyncio.sleep(0.02)
-        assert not task.done()
-        session.ring.push(Frame(b"next", 800, 600, session.clock.now(), changed=True))
-        await asyncio.wait_for(task, timeout=1)
-        assert agent._reply.await_args.args[-1]["ok"]
-        await agent._tool(event, "scroll")
-        session.live_act.assert_awaited_once_with(["scroll 400 300 0 120"])
-        for raw in ["scroll 400 300 0 120", "move 400 300", "click 400 300"]:
-            assert not (await agent.tool_act([raw]))["ok"]
-        assert session.live_act.await_count == 1
+        session.request = AsyncMock(return_value=False)  # user denies send
+        session.label = AsyncMock()
+
+        # 1. Message send click MUST ask confirmation; if denied, never clicks!
+        res = await agent.tool_click(target="Send", x=950, y=950, sends_message=True)
+        assert not res["ok"] and res.get("denied") is True
+        session.request.assert_awaited_once()
+        session.live_act.assert_not_awaited()
+
+        # 2. Message type_text(submit=True, sends_message=True) types draft, asks confirm, skips Enter on deny!
+        session.request.reset_mock()
+        session.live_act = AsyncMock(return_value=['type "hello" (ok)'])
+        async def push_after_type(lines):
+            session.ring.push(Frame(b"typed", 800, 600, session.clock.now() + 0.01, seq=2, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = push_after_type
+        res2 = await agent.tool_type_text(text="hello", submit=True, sends_message=True)
+        assert not res2["ok"] and res2.get("denied") is True and res2.get("draft_typed") is True
+        session.live_act.assert_awaited_once_with(['type "hello"'])
+        session.request.assert_awaited_once()
+
+        # 3. Generic click(x, y) executes and pushes fresh screen state!
+        session.live_act.reset_mock()
+        async def push_after_click(lines):
+            session.ring.push(Frame(b"clicked", 800, 600, session.clock.now() + 0.02, seq=3, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = push_after_click
+        res3 = await agent.tool_click(target="Search", x=500, y=200)
+        assert res3["ok"] and res3["frame_seq"] == 3 and res3["screen_changed"] is True
+        session.live_act.assert_awaited_once_with(["click 400 120"])
+
+        # 4. Generic scroll tool executes cleanly at normalized coordinates
+        session.live_act.reset_mock()
+        async def push_after_scroll(lines):
+            session.ring.push(Frame(b"scrolled", 800, 600, session.clock.now() + 0.03, seq=4, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = push_after_scroll
+        res4 = await agent.tool_scroll(direction="down", amount=2, x=500, y=500)
+        assert res4["ok"] and res4["frame_seq"] == 4
+        session.live_act.assert_awaited_once_with(["scroll 400 300 0 240"])
     asyncio.run(run())
 
 
@@ -171,23 +197,12 @@ def test_flare_stop_is_a_whole_command():
     assert not is_stop("search for Flare stop")
 
 
-def test_intelligence_driven_search_and_zero_second_icon_hint():
+def test_fuzzy_ocr_and_voice_turn_reset():
     async def run():
         session, agent = windows_agent()
-        # Searches are NOT hijacked into silent URL opens — the model acts visibly!
-        agent.tool_act = AsyncMock(return_value={"ok": True})
-        lines = ['click @"Ask Google"', 'type "gold price in Pakistan"', 'press enter']
-        await agent._tool(LiveEvent("tool_call", name="act", call_id="s1", args={"lines": lines}), "search gold price in Pakistan")
-        agent.tool_act.assert_awaited_once_with(lines=lines)
-
-        # Zero-second [X Y] visual hint resolves textless icons immediately
-        resolved, err = await agent._resolve_line('click @"Voice message" [950 950]')
-        assert err is None and resolved == "click 760 570", (resolved, err)
-
-        # UIA context stripping + synonyms match WhatsApp voice button locally
-        cands = [{"role": "button", "title": "Record voice message", "x": 740, "y": 540, "w": 40, "h": 40}]
-        m = match_ax("voice mic button in bottom right", cands)
-        assert m and m[0]["title"] == "Record voice message"
+        cands = [{"role": "text", "title": "Ahsan", "x": 120, "y": 360, "w": 80, "h": 24}]
+        m = match_ax("Ehsan chat", cands)
+        assert m and m[0]["title"] == "Ahsan"
 
         # New voice activity resets direct_handled so consecutive commands never drop
         agent.direct_handled = True

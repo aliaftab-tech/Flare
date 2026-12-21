@@ -19,57 +19,32 @@ import json
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
 
 from PIL import Image, ImageChops
 
-from .. import draw, instant
+from .. import draw
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line, quote
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Flare, a silent action-first voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+LIVE_PROMPT = f"""You are Flare, a real-time voice-and-vision computer-use assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}.
+You continuously hear the user's live voice and watch their desktop screen (1 FPS live video; the newest frame is always the current screen).
 
-Wait for a clear user instruction. Execute each requested action once. After a tool reply,
-check the current screen before continuing. Never retry an uncertain action automatically.
-A changed screen alone does not prove success. Use check for the expected result.
-If the user interrupts, stop the old sequence and follow the correction. Do NOT narrate actions unless the user asks a question — just execute silently and accurately!
-  For full email requests (e.g. "gmail open kar ke ali@gmail.com ko email type kar ke send karo"): open "https://mail.google.com" if not already open, click @"Compose button", type recipient + press enter, click @"Subject field", type subject, click @"Message Body", type message, and click @"Send button" when explicitly asked to send.
-
-Tools:
-- act(lines): run Freefall command lines in order, one per item:
-    open "AppName"     open "https://..." (instant app/website launcher — NEVER click Start menu or search bar to open an app!)
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  @"target" is the SHORT exact visible label of an element ("Bilal", "Search", "Compose", "Send", "Voice message") — keep it concise (1-3 words) so local OS UIA/OCR locates it in ~80ms!
-  For textless icons (like WhatsApp's bottom-right Voice Microphone icon, Attachment icon, Play/Pause icon, or thumbnails), append your estimated `0-1000` grid coordinates right after the target in brackets: `click @"Voice message" [970 950]` (X=0..1000 left-to-right, Y=0..1000 top-to-bottom). Flare tries local UIA/OCR first, and if the icon has no text, uses your `[X Y]` instantly with ZERO extra delay! Never write raw pixel coordinates without `@"target"`.
-  CORE INTELLIGENCE PRINCIPLES (SKYDIVE-GRADE AUTONOMOUS CO-PILOT):
-  1. VISUAL-FIRST REASONING: Always inspect the live screen before acting. Understand which app, tab, chat, or page is currently active. If the requested app/site (WhatsApp, Chrome, YouTube, Gmail, VS Code, etc.) is ALREADY visible, act directly inside it — NEVER re-open it! For WhatsApp, always use native desktop `open "WhatsApp"`, never web.whatsapp.com.
-  2. MOUSE-FIRST VISIBLE EXECUTION: Never silently spawn background search URLs behind the user's back when a browser or app is visible. Visibly move the cursor to the search box, chat, button, or input field, click it, type, and press Enter in ONE clean chained `act()` call (e.g. `["click @\"Ask Google\"", "type \"gold price in Pakistan\"", "press enter"]`).
-  3. FAST OS SHORTCUTS FOR WINDOW & TAB MANAGEMENT:
-     - New tab: `press ctrl+t` | Close active tab: `press ctrl+w`
-     - Minimize active window: `press cmd+down` (never minimize Flare Settings unless asked)
-     - Close active window / "close <App>": NEVER stop or pause yourself — focus the app if needed and use `press alt+f4`.
-  4. SMART CHAINING & ADAPTIVE RECOVERY: Chain obvious deterministic steps in ONE `act()` call (`click` → `type` → `press enter`). After navigation or opening a dialog, read the updated screen before continuing. If a target isn't visible yet, scroll or search intelligently to find it rather than repeating a failed click.
-  5. RESPECT SAFETY & DISAMBIGUATION: Respect confirmations and user cancellation. If a contact/file/item name has multiple visible matches, pause and call `say("Which <Name>?")` instead of guessing.
-  6. NATURAL MULTILINGUAL UNDERSTANDING: Understand English, Urdu, and Roman Urdu effortlessly at full intelligence level (e.g. YouTube Shorts, Reels, WhatsApp voice messages, Gmail compose/send, multi-step tasks) — act silently, accurately, and immediately.
-- A plain scroll, including "scroll karo" or "speed mein scroll", means ONE small scroll at screen center. Shorts/Reels: one wheel notch per request; up means previous. Never repeat it or scroll the sidebar.
-- scroll_continuous(active, direction, speed): ONLY on explicit continuous/auto/lagatar scroll requests. Speed alone never starts it. Default 0.8. Stop on request.
-- find(target): check whether an element exists and where; returns a ref like t1.
-- check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
-- say(text): show a short message on screen (for things the user must read).
-- draw(lines): draw on the user's screen to show where, never acting, one line per item:
-    circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
-    answer "a written answer with details"    clear
-  @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
-- task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
-
-If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+Operate purely through your generic computer-control tools by looking at the live screen and deciding the next step yourself:
+- Never assume an app's layout before seeing the screen. Inspect the current screen first, act on what is actually visible, then observe the updated screen returned after each action before deciding the next step.
+- Prefer visible mouse and keyboard actions inside whatever app or window is already open (click, type_text, press_key, scroll, drag). Only call open_app when the requested app is not already visible on screen.
+- For clicking elements: pass both a short visible text label in `target` (so local OCR/accessibility locks onto exact pixels in ~80 ms) AND your estimated `x`, `y` coordinates on a 0-1000 screen grid (X=0 left..1000 right, Y=0 top..1000 bottom) so textless icons work with zero extra delay.
+- MESSAGE-SEND SAFETY (MANDATORY): Before sending any message, chat reply, email, or public post (whether clicking a Send/Post button or pressing Enter to send a drafted message), ALWAYS set `sends_message: true` so the user gets an explicit confirmation prompt first. If the user cancels or denies, do NOT retry.
+- DISAMBIGUATION: If multiple matching contacts, files, or items appear on screen, pause and ask briefly using `say(...)` instead of guessing.
+- INTERRUPTION: If the user interrupts or corrects you, stop the previous plan immediately and follow the new instruction.
+- SILENT ACTION-FIRST: Understand any language the user speaks (including English, Urdu, and Roman Urdu). Execute directly without narrating routine steps unless the user asks a question or needs clarification."""
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -79,54 +54,131 @@ PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+_SEND_TARGET_RE = re.compile(r"\b(?:send|submit|post|publish|reply)\b", re.I)
 
 TOOLS = [
     ToolSpec(
-        "act",
-        'Run Freefall command lines in order (open "AppName", click @"target", type "text", press KEY, scroll, wait). Use open "AppName" to open/switch apps instantly, and @"description" for UI targets.',
+        "click",
+        "Click a visible UI element or screen point. Provide a short visible text label in `target` (if any) AND estimated `x`, `y` on a 0-1000 normalized grid (0=top-left, 1000=bottom-right). Set `sends_message=true` whenever clicking will send a message, email, or post.",
         {
             "type": "object",
             "properties": {
-                "lines": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": f"One command per item, at most {ACT_LINE_LIMIT} per call.",
-                }
+                "target": {"type": "string", "description": "Short visible text or icon description (1-3 words)."},
+                "x": {"type": "integer", "description": "Horizontal coordinate 0..1000 (left to right)."},
+                "y": {"type": "integer", "description": "Vertical coordinate 0..1000 (top to bottom)."},
+                "button": {"type": "string", "enum": ["left", "right"], "description": "Mouse button (default left)."},
+                "double": {"type": "boolean", "description": "True for double-click."},
+                "sends_message": {"type": "boolean", "description": "True if this click sends a message, email, or post (triggers user confirmation)."},
             },
-            "required": ["lines"],
+        },
+    ),
+    ToolSpec(
+        "type_text",
+        "Type text into the currently focused input field. Optionally set `submit=true` to press Enter afterwards. Set `sends_message=true` if submitting sends a message, email, or post.",
+        {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Exact text to type."},
+                "submit": {"type": "boolean", "description": "True to press Enter after typing (e.g. search box)."},
+                "sends_message": {"type": "boolean", "description": "True if submitting sends a message/email/post (asks user confirmation first)."},
+            },
+            "required": ["text"],
+        },
+    ),
+    ToolSpec(
+        "press_key",
+        'Press a keyboard key or shortcut (e.g. "enter", "escape", "tab", "backspace", "ctrl+t", "ctrl+w", "ctrl+l", "alt+f4", "win+down"). Set `sends_message=true` if this key sends a message/email/post.',
+        {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "Key name or chord joined with '+'."},
+                "sends_message": {"type": "boolean", "description": "True if pressing this key sends a message/email/post."},
+            },
+            "required": ["key"],
+        },
+    ),
+    ToolSpec(
+        "scroll",
+        "Scroll the mouse wheel once at screen position (x, y) on a 0-1000 grid (defaults to screen center 500, 500).",
+        {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["down", "up", "left", "right"]},
+                "amount": {"type": "integer", "description": "Wheel notches (1=small step, 3=normal, 6=large)."},
+                "x": {"type": "integer", "description": "Horizontal 0..1000 (default 500)."},
+                "y": {"type": "integer", "description": "Vertical 0..1000 (default 500)."},
+            },
+            "required": ["direction"],
         },
     ),
     ToolSpec(
         "scroll_continuous",
-        "Start or stop smooth continuous 60 Hz scrolling at a given speed (e.g. speed 0.8 for YouTube/reading, 0.4 slow, 1.5 fast; active=false to stop).",
+        "Start or stop smooth 60 Hz continuous scrolling (e.g. speed 0.8 for reading, 0.4 slow, 1.5 fast; active=false to stop).",
         {
             "type": "object",
             "properties": {
                 "active": {"type": "boolean", "description": "true to start/adjust scrolling, false to stop."},
-                "direction": {"type": "string", "enum": ["down", "up"], "description": "Scroll direction."},
-                "speed": {"type": "number", "description": "Speed multiplier (0.2 = very slow, 0.8 = smooth reading, 1.5 = fast)."},
+                "direction": {"type": "string", "enum": ["down", "up"]},
+                "speed": {"type": "number", "description": "Speed multiplier (0.2 slow, 0.8 default, 1.5 fast)."},
             },
             "required": ["active"],
         },
     ),
     ToolSpec(
-        "find",
-        "Locate a visible UI element by description. Returns a ref (t1, t2...) for act, or found=false.",
-        {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
+        "move_mouse",
+        "Move the AI pointer to a target or 0-1000 screen point without clicking.",
+        {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "target": {"type": "string"},
+            },
+        },
     ),
     ToolSpec(
-        "check",
-        "Ask a fast verifier a yes/no question about the current screen, e.g. 'Does the result list show Jev?'.",
-        {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
+        "drag",
+        "Click and drag from (x1, y1) to (x2, y2) on a 0-1000 normalized screen grid.",
+        {
+            "type": "object",
+            "properties": {
+                "x1": {"type": "integer"},
+                "y1": {"type": "integer"},
+                "x2": {"type": "integer"},
+                "y2": {"type": "integer"},
+            },
+            "required": ["x1", "y1", "x2", "y2"],
+        },
+    ),
+    ToolSpec(
+        "open_app",
+        "Open or focus a desktop application, folder, or URL via the OS launcher (only when it is not already visible on screen).",
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Application name, folder, or URL."},
+            },
+            "required": ["name"],
+        },
+    ),
+    ToolSpec(
+        "wait",
+        "Wait briefly (milliseconds, max 3000) for a page or window to finish loading, then return the fresh screen state.",
+        {
+            "type": "object",
+            "properties": {
+                "ms": {"type": "integer", "description": "Wait duration in milliseconds (100..3000)."},
+            },
+        },
     ),
     ToolSpec(
         "say",
-        "Show a short message to the user on screen.",
+        "Show a brief message or disambiguation question to the user on screen.",
         {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
     ),
     ToolSpec(
         "draw",
-        'Draw on the user\'s screen to show where (circle, arrow, step badge, label, answer card, clear). Never acts. Use @"description" for a place.',
+        'Draw visual annotations on screen without clicking (circle, arrow, step, label, answer, clear).',
         {
             "type": "object",
             "properties": {
@@ -136,16 +188,9 @@ TOOLS = [
         },
     ),
     ToolSpec(
-        "task",
-        "Task list and delegation. op: delegate (planner runs a long job in the background), add, status, stop.",
-        {
-            "type": "object",
-            "properties": {
-                "op": {"type": "string", "enum": ["delegate", "add", "status", "stop"]},
-                "text": {"type": "string"},
-            },
-            "required": ["op"],
-        },
+        "check",
+        "Ask a fast visual verifier a yes/no question about the current screen.",
+        {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
     ),
 ]
 
@@ -533,32 +578,6 @@ class LiveAgent:
                 elif hasattr(s, "stop"):
                     self.direct_handled = True
                     await s.stop()
-            elif (
-                ev.final
-                and not self.direct_handled
-                and not getattr(s, "voice_paused", False)
-                and getattr(s, "mode", None) == "drive"
-                and self.s.ring.newest() is not None
-            ):
-                # Skydive-speed local voice fast-path: run unambiguous instant commands
-                # ("open WhatsApp", "open Chrome", "new tab", "close tab", "minimize",
-                # "continuous scroll") immediately on final transcript (~80ms) instead of
-                # waiting 1.5s for the cloud model's tool_call roundtrip!
-                req = instant.match(self.user_text, platform=getattr(s, "platform", None))
-                fast_keys = {("control", "t"), ("control", "w"), ("cmd", "down"), ("cmd", "up")}
-                if req and (
-                    req.kind in {"open", "scroll_continuous"}
-                    or (req.kind == "press" and req.keys in fast_keys)
-                ):
-                    self.direct_handled = True
-                    if req.kind == "scroll_continuous":
-                        t = asyncio.create_task(self.tool_scroll_continuous(req.text != "stop", req.text, req.scale))
-                    else:
-                        f_now = self.s.ring.newest()
-                        lines = instant.plan(req, f_now.width, f_now.height)
-                        t = asyncio.create_task(self._run_act(lines, local_center=False))
-                    self.tasks.add(t)
-                    t.add_done_callback(self.tasks.discard)
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -640,6 +659,14 @@ class LiveAgent:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         handler = {
+            "click": self.tool_click,
+            "type_text": self.tool_type_text,
+            "press_key": self.tool_press_key,
+            "scroll": self.tool_scroll,
+            "move_mouse": self.tool_move_mouse,
+            "drag": self.tool_drag,
+            "open_app": self.tool_open_app,
+            "wait": self.tool_wait,
             "act": self.tool_act,
             "scroll_continuous": self.tool_scroll_continuous,
             "find": self.tool_find,
@@ -651,7 +678,6 @@ class LiveAgent:
         try:
             spoken = self.user_text if transcript is None else transcript
             words = " ".join(spoken.casefold().split()).rstrip(".!")
-            request = instant.match(spoken, platform=getattr(self.s, "platform", None))
             if (ev.name == "task" and ev.args.get("op") in {"stop", "status"}) or (
                 ev.name == "scroll_continuous" and ev.args.get("active") is False
             ):
@@ -660,26 +686,10 @@ class LiveAgent:
                 result = {"ok": True, "note": "Local voice control. Do not take any action."}
             elif getattr(self.s, "voice_paused", False):
                 result = {"ok": False, "error": "Paused by user"}
-            elif self.direct_handled and ev.name in {"act", "task", "scroll_continuous"}:
+            elif self.direct_handled and ev.name in {
+                "act", "task", "scroll_continuous", "click", "type_text", "press_key", "scroll", "move_mouse", "drag", "open_app"
+            }:
                 result = {"ok": True, "note": "Already handled. Wait for a new user instruction."}
-            elif (
-                ev.name in {"act", "scroll_continuous", "task"}
-                and request
-                and request.kind in {"scroll", "scroll_continuous"}
-            ):
-                self.direct_handled = True
-                if request.kind == "scroll_continuous":
-                    result = await self.tool_scroll_continuous(request.text != "stop", request.text, request.scale)
-                else:
-                    await self.s.stop_auto_scroll()
-                    frame = self.s.ring.newest()
-                    if frame is None:
-                        result = {"ok": False, "error": "No screen frame"}
-                    else:
-                        lines = instant.plan(request, frame.width, frame.height)
-                        result = await self._run_act(lines, local_center=True)
-            elif ev.name == "scroll_continuous":
-                result = await handler(**ev.args)
             elif ev.name in {"act", "task"}:
                 # Retries can have fresh call IDs. Reserve before awaiting execution.
                 args = ev.args
@@ -736,6 +746,208 @@ class LiveAgent:
         self.next_ref += 1
         self.refs[key] = found
         return key
+
+    def _norm_to_px(self, x: int | float, y: int | float, frame: Frame) -> tuple[int, int]:
+        gx = max(0.0, min(1000.0, float(x)))
+        gy = max(0.0, min(1000.0, float(y)))
+        px = max(0, min(frame.width - 1, round(gx * frame.width / 1000.0)))
+        py = max(0, min(frame.height - 1, round(gy * frame.height / 1000.0)))
+        return px, py
+
+    async def _confirm_message_send(self, summary: str) -> bool:
+        """Mandatory explicit user confirmation before sending any message, email, or post
+        — enforced even when general confirmations are turned off."""
+        s = self.s
+        if getattr(s, "mode", None) == "dry-run":
+            return True
+        if not hasattr(s, "request"):
+            return True
+        key = uuid.uuid4().hex
+        if hasattr(s, "label"):
+            await s.label("Waiting for you")
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=getattr(s, "cmd_id", 0),
+                summary=summary,
+                countdown_s=60,
+            )
+            return approved is True
+        finally:
+            if hasattr(s, "label"):
+                await s.label("Listening")
+
+    async def _push_fresh_state(self, result: dict, *, expect_change: bool = False) -> dict:
+        """Wait for a non-stale screen frame after an action, immediately push it to
+        the live model (respecting backend 1 FPS cap), and attach current OS state."""
+        view = await self._fresh_view(changed=expect_change, timeout=0.65 if expect_change else 0.35)
+        if view is None:
+            view = self.s.ring.newest()
+        if view is not None and not self.frame_held(view):
+            try:
+                if await self.backend.send_frame(view):
+                    self.metrics.frames_sent += 1
+            except Exception:
+                pass
+            result["frame_seq"] = view.seq
+            result["screen_changed"] = bool(view.changed)
+        front = getattr(self.s, "state", {}).get("frontmost_app") if hasattr(self.s, "state") else None
+        if isinstance(front, str) and front:
+            result["active_window"] = front
+        return result
+
+    async def _resolve_point(self, target: str = "", x: int | float | None = None, y: int | float | None = None) -> tuple[Found | None, str | None]:
+        frame = self.s.ring.newest()
+        if frame is None:
+            return None, "No screen frame yet"
+        if self.frame_held(frame):
+            return None, "Screen sharing is on hold"
+        clean_target = (target or "").strip()
+        if clean_target and self.resolver is not None and hasattr(self.resolver, "find_local"):
+            found = await self.resolver.find_local(clean_target)
+            if found is not None:
+                return found, None
+        if x is not None and y is not None:
+            px, py = self._norm_to_px(x, y, frame)
+            return Found(px, py, clean_target or f"({px},{py})", "vision-xy", 0.0, 0.9), None
+        if clean_target and self.resolver is not None:
+            found = await self.resolver.find(clean_target)
+            if found is not None:
+                return found, None
+        return None, f"Could not locate {clean_target or 'point'} on screen"
+
+    async def tool_click(
+        self,
+        target: str = "",
+        x: int | float | None = None,
+        y: int | float | None = None,
+        button: str = "left",
+        double: bool = False,
+        sends_message: bool = False,
+    ) -> dict:
+        clean_target = (target or "").strip()
+        must_confirm = bool(sends_message) or bool(clean_target and _SEND_TARGET_RE.search(clean_target))
+        if must_confirm:
+            label = f'Send message: click "{clean_target or "Send"}"'
+            if not await self._confirm_message_send(label):
+                self.denials += 1
+                return {"ok": False, "denied": True, "error": "User cancelled sending message. Do not retry."}
+        found, err = await self._resolve_point(clean_target, x, y)
+        if err or found is None:
+            return {"ok": False, "error": err or "target not found"}
+        self._ref(found)
+        if double:
+            line = f"double {found.x} {found.y}"
+        else:
+            suffix = " right" if str(button).lower() == "right" else ""
+            line = f"click {found.x} {found.y}{suffix}"
+        res = await self._run_act([line], local_center=False)
+        res["via"] = found.via
+        return await self._push_fresh_state(res)
+
+    async def tool_move_mouse(
+        self,
+        x: int | float | None = None,
+        y: int | float | None = None,
+        target: str = "",
+    ) -> dict:
+        found, err = await self._resolve_point(target, x, y)
+        if err or found is None:
+            return {"ok": False, "error": err or "target not found"}
+        self._ref(found)
+        res = await self._run_act([f"move {found.x} {found.y}"], local_center=False)
+        return await self._push_fresh_state(res)
+
+    async def tool_drag(self, x1: int | float, y1: int | float, x2: int | float, y2: int | float) -> dict:
+        frame = self.s.ring.newest()
+        if frame is None:
+            return {"ok": False, "error": "No screen frame yet"}
+        p1 = self._norm_to_px(x1, y1, frame)
+        p2 = self._norm_to_px(x2, y2, frame)
+        self._ref(Found(p1[0], p1[1], "drag-start", "vision-xy", 0.0, 0.9))
+        self._ref(Found(p2[0], p2[1], "drag-end", "vision-xy", 0.0, 0.9))
+        res = await self._run_act([f"drag {p1[0]} {p1[1]} {p2[0]} {p2[1]}"], local_center=False)
+        return await self._push_fresh_state(res)
+
+    async def tool_scroll(
+        self,
+        direction: str = "down",
+        amount: int = 3,
+        x: int | float = 500,
+        y: int | float = 500,
+    ) -> dict:
+        await self.s.stop_auto_scroll()
+        frame = self.s.ring.newest()
+        if frame is None:
+            return {"ok": False, "error": "No screen frame yet"}
+        px, py = self._norm_to_px(x, y, frame)
+        self._ref(Found(px, py, "scroll", "vision-xy", 0.0, 0.9))
+        notches = max(1, min(20, int(amount)))
+        delta = notches * 120
+        d = str(direction).lower()
+        dx, dy = 0, 0
+        if d == "up":
+            dy = -delta
+        elif d == "left":
+            dx = -delta
+        elif d == "right":
+            dx = delta
+        else:
+            dy = delta
+        res = await self._run_act([f"scroll {px} {py} {dx} {dy}"], local_center=False)
+        return await self._push_fresh_state(res, expect_change=True)
+
+    async def tool_type_text(self, text: str = "", submit: bool = False, sends_message: bool = False) -> dict:
+        if not isinstance(text, str) or not text:
+            return {"ok": False, "error": "text must be non-empty"}
+        lines = [f"type {quote(text)}"]
+        if submit:
+            if sends_message:
+                # Type the draft first so the user can review it on screen, then confirm before sending!
+                draft_res = await self._run_act(lines, local_center=False)
+                if not draft_res.get("ok"):
+                    return await self._push_fresh_state(draft_res)
+                if not await self._confirm_message_send(f'Send message: "{text[:48]}"'):
+                    self.denials += 1
+                    return {
+                        "ok": False,
+                        "denied": True,
+                        "draft_typed": True,
+                        "error": "User cancelled sending message. Draft stays in the box; do not send.",
+                    }
+                res = await self._run_act(["press enter"], local_center=False)
+                return await self._push_fresh_state(res)
+            lines.append("press enter")
+        res = await self._run_act(lines, local_center=False)
+        return await self._push_fresh_state(res)
+
+    async def tool_press_key(self, key: str = "", sends_message: bool = False) -> dict:
+        clean = " ".join(str(key).strip().split())
+        if not clean:
+            return {"ok": False, "error": "key must be non-empty"}
+        low = clean.lower().replace(" ", "")
+        is_send_chord = low in {"ctrl+enter", "control+enter", "ctrl+return", "control+return", "cmd+enter", "cmd+return"}
+        if sends_message or is_send_chord:
+            if not await self._confirm_message_send(f"Send message: press {clean}"):
+                self.denials += 1
+                return {"ok": False, "denied": True, "error": "User cancelled sending message. Do not retry."}
+        res = await self._run_act([f"press {clean}"], local_center=False)
+        return await self._push_fresh_state(res)
+
+    async def tool_open_app(self, name: str = "") -> dict:
+        clean = str(name).strip()
+        if not clean:
+            return {"ok": False, "error": "name must be non-empty"}
+        res = await self._run_act([f"open {quote(clean)}"], local_center=False)
+        return await self._push_fresh_state(res, expect_change=True)
+
+    async def tool_wait(self, ms: int = 500) -> dict:
+        clamped = max(100, min(3000, int(ms)))
+        await asyncio.sleep(clamped / 1000.0)
+        return await self._push_fresh_state({"ok": True, "waited_ms": clamped})
 
     async def tool_scroll_continuous(self, active: bool, direction: str = "down", speed: float = 0.8) -> dict:
         if not isinstance(active, bool):
