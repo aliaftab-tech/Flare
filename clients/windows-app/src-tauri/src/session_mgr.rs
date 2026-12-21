@@ -844,9 +844,10 @@ fn run_loop(
             } else {
                 let dt = last_tick.elapsed().as_secs_f64();
                 if dt >= 0.016 {
-                    // speed=1.0 -> ~1080 wheel units/sec (~9 notches/sec, buttery smooth)
-                    // speed=0.8 -> ~864 wheel units/sec (ideal YouTube/feed reading speed)
-                    accum += dt.min(0.05) * speed * 900.0;
+                    // Controlled, comfortable reading scroll speed:
+                    // speed=1.0 -> ~380 wheel units/sec (~3.1 notches/sec)
+                    // speed=0.8 -> ~304 wheel units/sec (~2.5 notches/sec, smooth & readable)
+                    accum += dt.min(0.05) * speed * 380.0;
                     let step = accum.trunc() as i32;
                     if step > 0 {
                         accum -= step as f64;

@@ -38,13 +38,15 @@ LIVE_PROMPT = f"""You are Flare, a real-time voice-and-vision computer-use assis
 You continuously hear the user's live voice and watch their desktop screen (1 FPS live video; the newest frame is always the current screen).
 
 Operate purely through your generic computer-control tools by looking at the live screen and deciding the next step yourself:
-- Never assume an app's layout before seeing the screen. Inspect the current screen first, act on what is actually visible, then observe the updated screen returned after each action before deciding the next step.
-- Prefer visible mouse and keyboard actions inside whatever app or window is already open (click, type_text, press_key, scroll, drag). Only call open_app when the requested app is not already visible on screen.
-- For clicking elements: pass both a short visible text label in `target` (so local OCR/accessibility locks onto exact pixels in ~80 ms) AND your estimated `x`, `y` coordinates on a 0-1000 screen grid (X=0 left..1000 right, Y=0 top..1000 bottom) so textless icons work with zero extra delay.
-- MESSAGE-SEND SAFETY (MANDATORY): Before sending any message, chat reply, email, or public post (whether clicking a Send/Post button or pressing Enter to send a drafted message), ALWAYS set `sends_message: true` so the user gets an explicit confirmation prompt first. If the user cancels or denies, do NOT retry.
-- DISAMBIGUATION: If multiple matching contacts, files, or items appear on screen, pause and ask briefly using `say(...)` instead of guessing.
-- INTERRUPTION: If the user interrupts or corrects you, stop the previous plan immediately and follow the new instruction.
-- SILENT ACTION-FIRST: Understand any language the user speaks (including English, Urdu, and Roman Urdu). Execute directly without narrating routine steps unless the user asks a question or needs clarification."""
+- SCREEN-FIRST REASONING: Always inspect the live screen before acting. Understand which window, tab, or input is currently focused. Only call `open_app` when the requested app is not already visible on screen.
+- VISIBLE MOUSE-FIRST INTERACTION: Always visibly move the cursor to the target before interacting. When typing into a search box, browser address bar, or text field, pass `target` and `(x, y)` directly to `type_text` (or call `click` first) so the cursor visibly moves to the field and verifies focus before typing — avoid blind keyboard shortcuts like `ctrl+l` when a visible input/address bar is on screen.
+- WINDOW CONTROLS: To minimize, maximize, or restore a window, ALWAYS call `manage_window(action="minimize"|"maximize"|"restore", target=...)` — never press `win+down` (which only un-maximizes maximized windows on Windows).
+- CONTROLLED SCROLLING: Use small controlled `scroll(direction, amount=2)` steps for normal scroll requests; use `scroll_continuous(active=true, ...)` only when the user asks for continuous scrolling, and stop immediately on any stop request.
+- CLICK ACCURACY: Pass both a short visible text label in `target` (for ~80 ms local OCR pixel lock) AND estimated `x`, `y` coordinates on a 0-1000 grid (0=top-left, 1000=bottom-right) for textless icons.
+- POST-ACTION VERIFICATION & ANTI-REPEAT: Every tool returns the fresh screen state (`screen_changed`, `active_window`, `recent_steps`). Read it before choosing the next step. Never blindly repeat an action that already ran or left the screen unchanged — adjust your approach or ask the user briefly with `say(...)`.
+- MESSAGE-SEND SAFETY (MANDATORY): Before sending any message, chat reply, email, or public post (clicking Send/Post or pressing Enter to send a drafted message), ALWAYS set `sends_message: true` so the user gets an explicit confirmation prompt first. If cancelled or denied, do NOT retry.
+- DISAMBIGUATION & INTERRUPTION: If multiple matching items appear, ask briefly via `say(...)`. If the user interrupts or says stop, halt immediately and follow the new instruction.
+- SILENT ACTION-FIRST: Understand any language naturally (English, Urdu, Roman Urdu). Act directly without narrating routine steps."""
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -74,11 +76,14 @@ TOOLS = [
     ),
     ToolSpec(
         "type_text",
-        "Type text into the currently focused input field. Optionally set `submit=true` to press Enter afterwards. Set `sends_message=true` if submitting sends a message, email, or post.",
+        "Visibly focus an input field (when `target` or `x`,`y` is provided, moves the mouse there and clicks first to guarantee focus) and type text. Optionally set `submit=true` to press Enter afterwards. Set `sends_message=true` if submitting sends a message, email, or post.",
         {
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "Exact text to type."},
+                "target": {"type": "string", "description": "Optional visible label of the input/search box to click and focus first."},
+                "x": {"type": "integer", "description": "Optional 0..1000 horizontal coordinate of the input box to click first."},
+                "y": {"type": "integer", "description": "Optional 0..1000 vertical coordinate of the input box to click first."},
                 "submit": {"type": "boolean", "description": "True to press Enter after typing (e.g. search box)."},
                 "sends_message": {"type": "boolean", "description": "True if submitting sends a message/email/post (asks user confirmation first)."},
             },
@@ -87,7 +92,7 @@ TOOLS = [
     ),
     ToolSpec(
         "press_key",
-        'Press a keyboard key or shortcut (e.g. "enter", "escape", "tab", "backspace", "ctrl+t", "ctrl+w", "ctrl+l", "alt+f4", "win+down"). Set `sends_message=true` if this key sends a message/email/post.',
+        'Press a keyboard key or shortcut (e.g. "enter", "escape", "tab", "backspace", "ctrl+t", "ctrl+w", "alt+f4"). Never use win+down to minimize; use manage_window instead. Set `sends_message=true` if this key sends a message/email/post.',
         {
             "type": "object",
             "properties": {
@@ -98,13 +103,25 @@ TOOLS = [
         },
     ),
     ToolSpec(
+        "manage_window",
+        'Minimize, maximize, or restore an application window cleanly at the OS level (genuinely minimizes even maximized windows). Optional `target` names a specific open window; omit for the active window.',
+        {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["minimize", "maximize", "restore"]},
+                "target": {"type": "string", "description": "Optional open window/app name; omit to act on the currently active window."},
+            },
+            "required": ["action"],
+        },
+    ),
+    ToolSpec(
         "scroll",
-        "Scroll the mouse wheel once at screen position (x, y) on a 0-1000 grid (defaults to screen center 500, 500).",
+        "Scroll the mouse wheel cleanly at screen position (x, y) on a 0-1000 grid (defaults to screen center 500, 500). Keep `amount` small and controlled (default 2; 1=tiny step, 2-3=normal, 5=page).",
         {
             "type": "object",
             "properties": {
                 "direction": {"type": "string", "enum": ["down", "up", "left", "right"]},
-                "amount": {"type": "integer", "description": "Wheel notches (1=small step, 3=normal, 6=large)."},
+                "amount": {"type": "integer", "description": "Controlled wheel notches 1..8 (default 2)."},
                 "x": {"type": "integer", "description": "Horizontal 0..1000 (default 500)."},
                 "y": {"type": "integer", "description": "Vertical 0..1000 (default 500)."},
             },
@@ -382,6 +399,8 @@ class LiveAgent:
         self.user_text = ""
         self.direct_handled = False
         self.handled_actions: set[str] = set()
+        self.recent_steps: list[str] = []
+        self.unchanged_streak = 0
         self.closed = False
         # Full-duplex models (gemini-live-duplex-1) send no `interrupted` and
         # cancel no tool calls: the agent does both when the user talks.
@@ -567,12 +586,28 @@ class LiveAgent:
             if not self.user_text.strip() and ev.text.strip():
                 self.direct_handled = False
                 self.handled_actions.clear()
+                self.unchanged_streak = 0
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and hasattr(s, "voice_control") and not is_stop(ev.text) and await s.voice_control(ev.text):
+            # Instant stop responsiveness: if continuous scrolling or an action is active
+            # and the live transcript already contains a stop command, halt immediately
+            # without waiting 350-600ms for end-of-speech finalization!
+            if (getattr(s, "auto_scrolling", False) or self._tool_tasks) and (
+                is_stop(ev.text) or is_stop(self.user_text)
+            ):
+                self._interrupt_tools()
+                if getattr(s, "auto_scrolling", False) and hasattr(s, "stop_auto_scroll"):
+                    await s.stop_auto_scroll()
+                if ev.final:
+                    if self.duplex:
+                        await self._spoken_stop()
+                    elif hasattr(s, "stop"):
+                        self.direct_handled = True
+                        await s.stop()
+            elif ev.final and hasattr(s, "voice_control") and not is_stop(ev.text) and await s.voice_control(ev.text):
                 self.direct_handled = True
-            if ev.final and is_stop(ev.text):
+            elif ev.final and is_stop(ev.text):
                 if self.duplex:
                     await self._spoken_stop()
                 elif hasattr(s, "stop"):
@@ -595,6 +630,7 @@ class LiveAgent:
                 self.user_text = ""
                 self.direct_handled = False
                 self.handled_actions.clear()
+                self.unchanged_streak = 0
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
@@ -662,6 +698,7 @@ class LiveAgent:
             "click": self.tool_click,
             "type_text": self.tool_type_text,
             "press_key": self.tool_press_key,
+            "manage_window": self.tool_manage_window,
             "scroll": self.tool_scroll,
             "move_mouse": self.tool_move_mouse,
             "drag": self.tool_drag,
@@ -675,6 +712,9 @@ class LiveAgent:
             "task": self.tool_task,
             "draw": self.tool_draw,
         }.get(ev.name)
+        acting_tools = {
+            "act", "task", "click", "type_text", "press_key", "manage_window", "scroll", "move_mouse", "drag", "open_app"
+        }
         try:
             spoken = self.user_text if transcript is None else transcript
             words = " ".join(spoken.casefold().split()).rstrip(".!")
@@ -686,12 +726,11 @@ class LiveAgent:
                 result = {"ok": True, "note": "Local voice control. Do not take any action."}
             elif getattr(self.s, "voice_paused", False):
                 result = {"ok": False, "error": "Paused by user"}
-            elif self.direct_handled and ev.name in {
-                "act", "task", "scroll_continuous", "click", "type_text", "press_key", "scroll", "move_mouse", "drag", "open_app"
-            }:
+            elif self.direct_handled and ev.name in (acting_tools | {"scroll_continuous"}):
                 result = {"ok": True, "note": "Already handled. Wait for a new user instruction."}
-            elif ev.name in {"act", "task"}:
-                # Retries can have fresh call IDs. Reserve before awaiting execution.
+            elif ev.name in acting_tools:
+                # Per-turn anti-repeat guard across ALL generic acting tools: prevents
+                # the model from forgetting an action just ran and repeating it blindly.
                 args = ev.args
                 if ev.name == "act":
                     lines = args.get("lines", [])
@@ -700,7 +739,12 @@ class LiveAgent:
                     args = [line.strip() for line in lines if line.strip()]
                 key = json.dumps([ev.name, args], sort_keys=True)
                 if key in self.handled_actions:
-                    result = {"ok": True, "note": "Duplicate suppressed. Wait for user input."}
+                    result = {
+                        "ok": True,
+                        "duplicate_suppressed": True,
+                        "note": "Exact same action already executed in this turn. Inspect the fresh screen or wait for new user input.",
+                        "recent_steps": self.recent_steps[-3:],
+                    }
                 else:
                     self.handled_actions.add(key)
                     result = await handler(**ev.args)
@@ -780,23 +824,70 @@ class LiveAgent:
             if hasattr(s, "label"):
                 await s.label("Listening")
 
-    async def _push_fresh_state(self, result: dict, *, expect_change: bool = False) -> dict:
-        """Wait for a non-stale screen frame after an action, immediately push it to
-        the live model (respecting backend 1 FPS cap), and attach current OS state."""
+    def _pixel_changed(self, pre: Frame | None, post: Frame | None) -> tuple[bool, float]:
+        """Fast (~2ms) genuine pixel-diff verification between pre- and post-action frames."""
+        if post is None:
+            return False, 0.0
+        if pre is None or pre.seq == post.seq:
+            return bool(post.changed), (1.0 if post.changed else 0.0)
+        try:
+            with Image.open(BytesIO(pre.jpeg)) as a, Image.open(BytesIO(post.jpeg)) as b:
+                frac, box = diff_box(a.convert("RGB"), b.convert("RGB"))
+                return (box is not None and frac > 0.0005), round(frac, 4)
+        except Exception:
+            # Non-JPEG test stubs: fall back to frame metadata.
+            changed = bool(post.changed) or (post.jpeg != pre.jpeg)
+            return changed, (1.0 if changed else 0.0)
+
+    def _record_step(self, step_summary: str, changed: bool, ok: bool) -> None:
+        tag = "changed" if changed else "unchanged"
+        self.recent_steps.append(f"{step_summary} -> {'ok' if ok else 'fail'} ({tag})")
+        if len(self.recent_steps) > 6:
+            self.recent_steps = self.recent_steps[-6:]
+        if ok and changed:
+            self.unchanged_streak = 0
+        elif ok and not changed:
+            self.unchanged_streak += 1
+
+    async def _push_fresh_state(
+        self,
+        result: dict,
+        *,
+        pre_frame: Frame | None = None,
+        step_summary: str = "",
+        expect_change: bool = False,
+    ) -> dict:
+        """Wait for a non-stale screen frame after an action, verify real pixel change,
+        immediately push the fresh frame to the live model, and attach recent context."""
         view = await self._fresh_view(changed=expect_change, timeout=0.65 if expect_change else 0.35)
         if view is None:
             view = self.s.ring.newest()
+        changed = False
+        changed_frac = 0.0
         if view is not None and not self.frame_held(view):
+            changed, changed_frac = self._pixel_changed(pre_frame, view)
             try:
                 if await self.backend.send_frame(view):
                     self.metrics.frames_sent += 1
             except Exception:
                 pass
             result["frame_seq"] = view.seq
-            result["screen_changed"] = bool(view.changed)
+            result["screen_changed"] = changed
+            result["changed_pct"] = round(changed_frac * 100.0, 2)
+        else:
+            result["screen_changed"] = False
         front = getattr(self.s, "state", {}).get("frontmost_app") if hasattr(self.s, "state") else None
         if isinstance(front, str) and front:
             result["active_window"] = front
+        if step_summary:
+            self._record_step(step_summary, changed, bool(result.get("ok")))
+        if self.recent_steps:
+            result["recent_steps"] = self.recent_steps[-3:]
+        if self.unchanged_streak >= 2:
+            result["recovery_hint"] = (
+                "Screen did not visibly change on the last 2 actions. Do NOT repeat the same action — "
+                "inspect the fresh screen carefully, try a different target/method, or ask the user briefly with say()."
+            )
         return result
 
     async def _resolve_point(self, target: str = "", x: int | float | None = None, y: int | float | None = None) -> tuple[Found | None, str | None]:
@@ -835,6 +926,7 @@ class LiveAgent:
             if not await self._confirm_message_send(label):
                 self.denials += 1
                 return {"ok": False, "denied": True, "error": "User cancelled sending message. Do not retry."}
+        pre_frame = self.s.ring.newest()
         found, err = await self._resolve_point(clean_target, x, y)
         if err or found is None:
             return {"ok": False, "error": err or "target not found"}
@@ -846,7 +938,7 @@ class LiveAgent:
             line = f"click {found.x} {found.y}{suffix}"
         res = await self._run_act([line], local_center=False)
         res["via"] = found.via
-        return await self._push_fresh_state(res)
+        return await self._push_fresh_state(res, pre_frame=pre_frame, step_summary=f"click({clean_target or f'{found.x},{found.y}'})")
 
     async def tool_move_mouse(
         self,
@@ -854,38 +946,39 @@ class LiveAgent:
         y: int | float | None = None,
         target: str = "",
     ) -> dict:
+        pre_frame = self.s.ring.newest()
         found, err = await self._resolve_point(target, x, y)
         if err or found is None:
             return {"ok": False, "error": err or "target not found"}
         self._ref(found)
         res = await self._run_act([f"move {found.x} {found.y}"], local_center=False)
-        return await self._push_fresh_state(res)
+        return await self._push_fresh_state(res, pre_frame=pre_frame, step_summary=f"move({target or f'{found.x},{found.y}'})")
 
     async def tool_drag(self, x1: int | float, y1: int | float, x2: int | float, y2: int | float) -> dict:
-        frame = self.s.ring.newest()
-        if frame is None:
+        pre_frame = self.s.ring.newest()
+        if pre_frame is None:
             return {"ok": False, "error": "No screen frame yet"}
-        p1 = self._norm_to_px(x1, y1, frame)
-        p2 = self._norm_to_px(x2, y2, frame)
+        p1 = self._norm_to_px(x1, y1, pre_frame)
+        p2 = self._norm_to_px(x2, y2, pre_frame)
         self._ref(Found(p1[0], p1[1], "drag-start", "vision-xy", 0.0, 0.9))
         self._ref(Found(p2[0], p2[1], "drag-end", "vision-xy", 0.0, 0.9))
         res = await self._run_act([f"drag {p1[0]} {p1[1]} {p2[0]} {p2[1]}"], local_center=False)
-        return await self._push_fresh_state(res)
+        return await self._push_fresh_state(res, pre_frame=pre_frame, step_summary="drag")
 
     async def tool_scroll(
         self,
         direction: str = "down",
-        amount: int = 3,
+        amount: int = 2,
         x: int | float = 500,
         y: int | float = 500,
     ) -> dict:
         await self.s.stop_auto_scroll()
-        frame = self.s.ring.newest()
-        if frame is None:
+        pre_frame = self.s.ring.newest()
+        if pre_frame is None:
             return {"ok": False, "error": "No screen frame yet"}
-        px, py = self._norm_to_px(x, y, frame)
+        px, py = self._norm_to_px(x, y, pre_frame)
         self._ref(Found(px, py, "scroll", "vision-xy", 0.0, 0.9))
-        notches = max(1, min(20, int(amount)))
+        notches = max(1, min(8, int(amount)))
         delta = notches * 120
         d = str(direction).lower()
         dx, dy = 0, 0
@@ -898,18 +991,40 @@ class LiveAgent:
         else:
             dy = delta
         res = await self._run_act([f"scroll {px} {py} {dx} {dy}"], local_center=False)
-        return await self._push_fresh_state(res, expect_change=True)
+        return await self._push_fresh_state(
+            res, pre_frame=pre_frame, step_summary=f"scroll({d},{notches})", expect_change=True
+        )
 
-    async def tool_type_text(self, text: str = "", submit: bool = False, sends_message: bool = False) -> dict:
+    async def tool_type_text(
+        self,
+        text: str = "",
+        target: str = "",
+        x: int | float | None = None,
+        y: int | float | None = None,
+        submit: bool = False,
+        sends_message: bool = False,
+    ) -> dict:
         if not isinstance(text, str) or not text:
             return {"ok": False, "error": "text must be non-empty"}
-        lines = [f"type {quote(text)}"]
+        pre_frame = self.s.ring.newest()
+        lines: list[str] = []
+        focused_target = ""
+        # Mouse-first focus verification: if target or (x, y) is given, visibly move
+        # the cursor there and click to guarantee input focus BEFORE typing!
+        if (target and target.strip()) or (x is not None and y is not None):
+            found, err = await self._resolve_point(target, x, y)
+            if err or found is None:
+                return {"ok": False, "error": err or "Could not locate input field to focus before typing"}
+            self._ref(found)
+            lines.append(f"click {found.x} {found.y}")
+            focused_target = target.strip() or f"{found.x},{found.y}"
+        lines.append(f"type {quote(text)}")
         if submit:
             if sends_message:
-                # Type the draft first so the user can review it on screen, then confirm before sending!
+                # Focus & type the draft first so the user can review it on screen, then confirm before sending!
                 draft_res = await self._run_act(lines, local_center=False)
                 if not draft_res.get("ok"):
-                    return await self._push_fresh_state(draft_res)
+                    return await self._push_fresh_state(draft_res, pre_frame=pre_frame, step_summary=f"type({text[:24]})")
                 if not await self._confirm_message_send(f'Send message: "{text[:48]}"'):
                     self.denials += 1
                     return {
@@ -919,10 +1034,12 @@ class LiveAgent:
                         "error": "User cancelled sending message. Draft stays in the box; do not send.",
                     }
                 res = await self._run_act(["press enter"], local_center=False)
-                return await self._push_fresh_state(res)
+                return await self._push_fresh_state(res, pre_frame=pre_frame, step_summary=f"send({text[:24]})")
             lines.append("press enter")
         res = await self._run_act(lines, local_center=False)
-        return await self._push_fresh_state(res)
+        if focused_target:
+            res["focused_target"] = focused_target
+        return await self._push_fresh_state(res, pre_frame=pre_frame, step_summary=f"type({text[:24]})")
 
     async def tool_press_key(self, key: str = "", sends_message: bool = False) -> dict:
         clean = " ".join(str(key).strip().split())
@@ -934,20 +1051,35 @@ class LiveAgent:
             if not await self._confirm_message_send(f"Send message: press {clean}"):
                 self.denials += 1
                 return {"ok": False, "denied": True, "error": "User cancelled sending message. Do not retry."}
+        pre_frame = self.s.ring.newest()
         res = await self._run_act([f"press {clean}"], local_center=False)
-        return await self._push_fresh_state(res)
+        return await self._push_fresh_state(res, pre_frame=pre_frame, step_summary=f"press({clean})")
+
+    async def tool_manage_window(self, action: str = "minimize", target: str = "") -> dict:
+        act = str(action).strip().lower()
+        if act not in {"minimize", "maximize", "restore"}:
+            return {"ok": False, "error": f"unsupported window action {action!r}; use minimize, maximize, or restore"}
+        pre_frame = self.s.ring.newest()
+        clean_target = str(target or "").strip()
+        directive = f"__win_{act}__ {clean_target}" if clean_target else f"__win_{act}__"
+        res = await self._run_act([f"open {quote(directive)}"], local_center=False)
+        return await self._push_fresh_state(
+            res, pre_frame=pre_frame, step_summary=f"window:{act}({clean_target or 'active'})", expect_change=True
+        )
 
     async def tool_open_app(self, name: str = "") -> dict:
         clean = str(name).strip()
         if not clean:
             return {"ok": False, "error": "name must be non-empty"}
+        pre_frame = self.s.ring.newest()
         res = await self._run_act([f"open {quote(clean)}"], local_center=False)
-        return await self._push_fresh_state(res, expect_change=True)
+        return await self._push_fresh_state(res, pre_frame=pre_frame, step_summary=f"open({clean})", expect_change=True)
 
     async def tool_wait(self, ms: int = 500) -> dict:
+        pre_frame = self.s.ring.newest()
         clamped = max(100, min(3000, int(ms)))
         await asyncio.sleep(clamped / 1000.0)
-        return await self._push_fresh_state({"ok": True, "waited_ms": clamped})
+        return await self._push_fresh_state({"ok": True, "waited_ms": clamped}, pre_frame=pre_frame)
 
     async def tool_scroll_continuous(self, active: bool, direction: str = "down", speed: float = 0.8) -> dict:
         if not isinstance(active, bool):

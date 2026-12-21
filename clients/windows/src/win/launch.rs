@@ -23,8 +23,8 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
 };
 use windows::core::PCWSTR;
 
@@ -91,7 +91,14 @@ fn spawn_exe(program: impl AsRef<Path>) -> Result<(), String> {
         .map_err(|e| format!("open: cannot launch {}: {e}", program.as_ref().display()))
 }
 
-fn focus_running_window(query: &str) -> Option<String> {
+fn is_own_flare_process(pid: u32) -> bool {
+    probe::image_path(pid).is_some_and(|p| {
+        let low = p.to_ascii_lowercase();
+        low.ends_with("freefall-desktop.exe") || low.ends_with("flare.exe")
+    })
+}
+
+fn find_running_window_hwnd(query: &str) -> Option<(isize, String)> {
     let q_norm = normalize(query);
     if q_norm.is_empty() {
         return None;
@@ -104,7 +111,7 @@ fn focus_running_window(query: &str) -> Option<String> {
             continue;
         }
         let (pid, _) = winlist::owner(&w);
-        if pid == 0 {
+        if pid == 0 || is_own_flare_process(pid) {
             continue;
         }
         let stem = probe::image_path(pid)
@@ -118,10 +125,6 @@ fn focus_running_window(query: &str) -> Option<String> {
                 )
             })
             .unwrap_or_default();
-        // Never match our own Freefall desktop app windows.
-        if stem.eq_ignore_ascii_case("freefall-desktop") {
-            continue;
-        }
         let title = probe::title(w.hwnd);
         let stem_norm = normalize(&stem);
         let title_low = title.to_ascii_lowercase();
@@ -148,7 +151,11 @@ fn focus_running_window(query: &str) -> Option<String> {
         }
     }
 
-    let (_, raw_hwnd, label) = best?;
+    best.map(|(_, hwnd, label)| (hwnd, label))
+}
+
+fn focus_running_window(query: &str) -> Option<String> {
+    let (raw_hwnd, label) = find_running_window_hwnd(query)?;
     let hwnd = probe::hwnd(raw_hwnd);
     // SAFETY: valid top-level HWND returned by EnumWindows.
     unsafe {
@@ -201,23 +208,73 @@ fn adjust_brightness(delta: i32) -> Result<String, String> {
         .map_err(|e| format!("open: brightness adjust failed: {e}"))
 }
 
-fn minimize_foreground() -> Result<String, String> {
-    // SAFETY: GetForegroundWindow + ShowWindow(SW_MINIMIZE) on the active non-Flare window.
-    unsafe {
-        let fg = GetForegroundWindow();
+/// Generic Win32 window state control (`minimize` | `maximize` | `restore`).
+/// Always genuinely minimizes maximized windows via `ShowWindow(SW_MINIMIZE)`
+/// instead of `Win+Down` (which only un-maximizes/restores on Windows 10/11).
+/// Never minimizes or alters Flare's own windows or shell desktop/taskbar.
+fn apply_window_action(action: &str, target: Option<&str>) -> Result<String, String> {
+    let target_trim = target.map(str::trim).filter(|s| !s.is_empty());
+    let (raw_hwnd, label) = if let Some(q) = target_trim {
+        find_running_window_hwnd(q).ok_or_else(|| format!("window: could not find open window \"{q}\""))?
+    } else {
+        // SAFETY: plain read of foreground HWND.
+        let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() {
-            return Err("minimize: no active window".into());
+            return Err("window: no active window".into());
         }
+        let class = probe::class_name(fg);
         let (pid, _) = probe::owner_of(fg);
-        if let Some(path) = probe::image_path(pid) {
-            let low = path.to_ascii_lowercase();
-            if low.ends_with("freefall-desktop.exe") || low.ends_with("flare.exe") {
-                return Ok("Skipped Flare window".to_string());
-            }
+        if winlist::is_shell_window(&class) || is_own_flare_process(pid) {
+            // Fall back to the topmost non-Flare, non-shell visible window so
+            // clicking Drop Buddy / overlay never prevents minimizing the user's app!
+            let fallback = probe::raw_windows().into_iter().find_map(|w| {
+                if !w.visible || w.cloaked || w.iconic || w.tool || winlist::is_shell_window(&w.class) {
+                    return None;
+                }
+                let (wpid, _) = winlist::owner(&w);
+                if wpid == 0 || is_own_flare_process(wpid) {
+                    return None;
+                }
+                let title = probe::title(w.hwnd);
+                (!title.trim().is_empty()).then_some((w.hwnd, title))
+            });
+            fallback.ok_or_else(|| "window: no non-shell app window to control".to_string())?
+        } else {
+            let title = probe::title(fg.0 as isize);
+            (fg.0 as isize, if title.is_empty() { "active window".into() } else { title })
         }
-        let _ = ShowWindow(fg, SW_MINIMIZE);
+    };
+
+    let hwnd = probe::hwnd(raw_hwnd);
+    let cmd = match action {
+        "minimize" => SW_MINIMIZE,
+        "maximize" => SW_MAXIMIZE,
+        "restore" => SW_RESTORE,
+        _ => return Err(format!("window: unsupported action \"{action}\"")),
+    };
+    // SAFETY: validated top-level non-shell, non-Flare HWND.
+    unsafe {
+        let _ = ShowWindow(hwnd, cmd);
     }
-    Ok("Minimized".to_string())
+    Ok(format!("{action}: {label}"))
+}
+
+fn parse_window_directive(raw: &str) -> Option<(&str, Option<&str>)> {
+    let (action, rest) = if let Some(r) = raw.strip_prefix("__win_minimize__") {
+        ("minimize", r)
+    } else if let Some(r) = raw.strip_prefix("__win_maximize__") {
+        ("maximize", r)
+    } else if let Some(r) = raw.strip_prefix("__win_restore__") {
+        ("restore", r)
+    } else {
+        return None;
+    };
+    let target = rest.trim();
+    Some((action, (!target.is_empty()).then_some(target)))
+}
+
+fn minimize_foreground() -> Result<String, String> {
+    apply_window_action("minimize", None)
 }
 
 fn launch_known_alias(key: &str) -> Option<Result<String, String>> {
@@ -507,6 +564,12 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
         return Err("bad_command: invalid open target".into());
     }
 
+    // 0. Generic OS window directives (`window:minimize`, `window:minimize:<app>`,
+    //    `window:maximize`, `window:restore`) — never subject to 5s open dedup!
+    if let Some((action, target)) = parse_window_directive(name) {
+        return apply_window_action(action, target);
+    }
+
     let dkey = dedup_key(name);
 
     // If a known site/app is already the visible title of an open window, bring it
@@ -581,4 +644,22 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
 
     // 6. Universal UWP / Microsoft Store app lookup (`Get-StartApps`).
     launch_via_start_apps(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_generic_window_directives() {
+        assert_eq!(parse_window_directive("__win_minimize__"), Some(("minimize", None)));
+        assert_eq!(
+            parse_window_directive("__win_minimize__ WhatsApp"),
+            Some(("minimize", Some("WhatsApp")))
+        );
+        assert_eq!(parse_window_directive("__win_maximize__"), Some(("maximize", None)));
+        assert_eq!(parse_window_directive("__win_restore__ Chrome"), Some(("restore", Some("Chrome"))));
+        assert_eq!(parse_window_directive("__win_unknown__"), None);
+        assert_eq!(parse_window_directive("https://example.com"), None);
+    }
 }

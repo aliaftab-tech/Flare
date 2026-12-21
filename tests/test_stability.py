@@ -220,3 +220,76 @@ def test_duplicate_tool_string_and_array_are_one_action():
             await agent._tool(LiveEvent("tool_call", name="act", args={"lines": lines}), "type and submit")
         agent.tool_act.assert_awaited_once()
     asyncio.run(run())
+
+
+def test_reliability_scenarios_minimize_scroll_focus_memory_and_stop():
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    def jpeg_bytes(draw_box=False):
+        im = Image.new("RGB", (320, 200), (240, 240, 245))
+        if draw_box:
+            ImageDraw.Draw(im).rectangle([40, 40, 200, 140], fill=(30, 120, 220))
+        buf = BytesIO()
+        im.save(buf, "JPEG", quality=75)
+        return buf.getvalue()
+
+    async def run():
+        session, agent = windows_agent()
+        f0 = jpeg_bytes(False)
+        f1 = jpeg_bytes(True)
+        session.ring.push(Frame(f0, 800, 600, 0.0, seq=1, changed=True))
+
+        # 1. Minimize uses generic OS window:minimize directive (never Win+Down!)
+        async def push_changed(lines):
+            session.ring.push(Frame(f1, 800, 600, session.clock.now() + 0.01, seq=session.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = push_changed
+        r_min = await agent.tool_manage_window(action="minimize", target="Notepad")
+        assert r_min["ok"] and r_min["screen_changed"] is True
+        session.live_act.assert_awaited_with(['open "__win_minimize__ Notepad"'])
+
+        # 2. Controlled scroll clamps excessive amount & interim "stop" halts auto_scrolling immediately!
+        session.live_act.reset_mock()
+        r_scr = await agent.tool_scroll(direction="down", amount=99, x=500, y=500)
+        assert r_scr["ok"]
+        session.live_act.assert_awaited_with(["scroll 400 300 0 960"])  # clamped to max 8 notches (8*120)
+
+        session.auto_scrolling = True
+        session.stop_auto_scroll = AsyncMock()
+        await agent._on_event(LiveEvent("transcript_in", text="stop", final=False))
+        session.stop_auto_scroll.assert_awaited_once()
+
+        # 3. Mouse-first focus-before-typing: type_text with target+(x,y) visibly clicks BEFORE typing!
+        session.live_act.reset_mock()
+        posted = []
+        async def record_lines(lines):
+            posted.extend(lines)
+            session.ring.push(Frame(f1, 800, 600, session.clock.now() + 0.02, seq=session.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = record_lines
+        r_type = await agent.tool_type_text(text="gold price", target="Search", x=500, y=200, submit=True)
+        assert r_type["ok"] and r_type.get("focused_target") == "Search"
+        assert posted == ["click 400 120", 'type "gold price"', "press enter"], posted
+
+        # 4. Anti-repeat guard on generic tools + unchanged-screen recovery hint!
+        await agent._on_event(LiveEvent("activity", active=True))
+        session.ring.push(Frame(f0, 800, 600, session.clock.now() + 0.03, seq=session.ring.seq + 1, changed=False))
+        async def push_identical(lines):
+            session.ring.push(Frame(f0, 800, 600, session.clock.now() + 0.04, seq=session.ring.seq + 1, changed=False))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = push_identical
+        await agent._tool(LiveEvent("tool_call", name="click", call_id="c1", args={"target": "Btn", "x": 100, "y": 100}))
+        first_reply = agent._reply.await_args.args[-1]
+        assert first_reply["screen_changed"] is False
+        # Exact same click in the same turn is suppressed instead of repeating!
+        await agent._tool(LiveEvent("tool_call", name="click", call_id="c2", args={"target": "Btn", "x": 100, "y": 100}))
+        dup_reply = agent._reply.await_args.args[-1]
+        assert dup_reply.get("duplicate_suppressed") is True and dup_reply.get("recent_steps")
+        # Second distinct unchanged click triggers recovery_hint!
+        await agent._tool(LiveEvent("tool_call", name="click", call_id="c3", args={"target": "Btn2", "x": 120, "y": 100}))
+        rec_reply = agent._reply.await_args.args[-1]
+        assert "recovery_hint" in rec_reply
+
+    asyncio.run(run())
+

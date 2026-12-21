@@ -115,10 +115,10 @@ export function Overlay() {
       }, holdMs);
     });
 
-    // Skydive-style organic human cursor rest: 700ms after finishing an action,
-    // drift a natural varied distance (110-185px) away from the clicked target
-    // into open neutral screen space (NEVER returning to one robotic corner and
-    // NEVER sitting on top of app toolbars/buttons like YouTube Create/Bell!).
+    // Skydive-style organic human cursor rest: after 1150ms of idle, drift a gentle
+    // varied distance (75-135px) away from the clicked target into open neutral space
+    // (staying poised near the workspace mid-task, never wandering to a fixed corner
+    // and never covering top toolbars/buttons!).
     let restStep = 0;
     const enterRest = () => {
       lastClickRef.current = false;
@@ -127,13 +127,11 @@ export function Overlay() {
       const curY = targetRef.current.y;
       const w = window.innerWidth;
       const h = window.innerHeight;
-      // Pick a varied organic direction away from screen edges and top toolbars
       const angles = [0.65, 2.35, -0.75, 1.35, 2.75, -2.25, 0.25, 1.95];
       const baseAngle = angles[restStep++ % angles.length] + (Math.random() - 0.5) * 0.45;
-      const dist = 115 + Math.random() * 75;
+      const dist = 75 + Math.random() * 60;
       let rx = curX + Math.cos(baseAngle) * dist;
       let ry = curY + Math.sin(baseAngle) * dist;
-      // Keep strictly inside the neutral mid-screen safe band (never top toolbar!)
       const minX = Math.round(w * 0.18);
       const maxX = Math.round(w * 0.80);
       const minY = Math.round(Math.max(150, h * 0.26));
@@ -154,7 +152,7 @@ export function Overlay() {
         return;
       }
       setResting(false);
-      idleTimer = window.setTimeout(enterRest, 700);
+      idleTimer = window.setTimeout(enterRest, 1150);
       const dpr = window.devicePixelRatio || 1;
       const lx = Math.max(0, Math.min(window.innerWidth - 4, cur.x / dpr));
       const ly = Math.max(0, Math.min(window.innerHeight - 4, cur.y / dpr));
