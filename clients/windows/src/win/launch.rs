@@ -16,15 +16,22 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_NamePropertyId,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_CLOSE, WM_SYSCOMMAND,
 };
 use windows::core::PCWSTR;
 
@@ -208,10 +215,70 @@ fn adjust_brightness(delta: i32) -> Result<String, String> {
         .map_err(|e| format!("open: brightness adjust failed: {e}"))
 }
 
-/// Generic Win32 window state control (`minimize` | `maximize` | `restore`).
-/// Always genuinely minimizes maximized windows via `ShowWindow(SW_MINIMIZE)`
-/// instead of `Win+Down` (which only un-maximizes/restores on Windows 10/11).
-/// Never minimizes or alters Flare's own windows or shell desktop/taskbar.
+fn is_window_maximized_or_filling_workarea(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    // SAFETY: read-only window/monitor queries on a valid HWND.
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            return true;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if mon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let work_w = (mi.rcWork.right - mi.rcWork.left).max(1) as f64;
+        let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1) as f64;
+        let win_w = (wr.right - wr.left).max(0) as f64;
+        let win_h = (wr.bottom - wr.top).max(0) as f64;
+        (win_w / work_w) >= 0.90 && (win_h / work_h) >= 0.90
+    }
+}
+
+fn bring_hwnd_foreground(hwnd: windows::Win32::Foundation::HWND) {
+    // SAFETY: valid top-level HWND.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
+fn poll_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if pred() {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Generic Win32 window state control (`minimize` | `maximize` | `restore` | `close`)
+/// with real OS postcondition verification (never assumes ShowWindow/PostMessage succeeded!).
+/// Never alters Flare's own windows or shell desktop/taskbar.
 fn apply_window_action(action: &str, target: Option<&str>) -> Result<String, String> {
     let target_trim = target.map(str::trim).filter(|s| !s.is_empty());
     let (raw_hwnd, label) = if let Some(q) = target_trim {
@@ -225,8 +292,6 @@ fn apply_window_action(action: &str, target: Option<&str>) -> Result<String, Str
         let class = probe::class_name(fg);
         let (pid, _) = probe::owner_of(fg);
         if winlist::is_shell_window(&class) || is_own_flare_process(pid) {
-            // Fall back to the topmost non-Flare, non-shell visible window so
-            // clicking Drop Buddy / overlay never prevents minimizing the user's app!
             let fallback = probe::raw_windows().into_iter().find_map(|w| {
                 if !w.visible || w.cloaked || w.iconic || w.tool || winlist::is_shell_window(&w.class) {
                     return None;
@@ -246,17 +311,198 @@ fn apply_window_action(action: &str, target: Option<&str>) -> Result<String, Str
     };
 
     let hwnd = probe::hwnd(raw_hwnd);
-    let cmd = match action {
-        "minimize" => SW_MINIMIZE,
-        "maximize" => SW_MAXIMIZE,
-        "restore" => SW_RESTORE,
-        _ => return Err(format!("window: unsupported action \"{action}\"")),
-    };
-    // SAFETY: validated top-level non-shell, non-Flare HWND.
-    unsafe {
-        let _ = ShowWindow(hwnd, cmd);
+    match action {
+        "minimize" => {
+            // SAFETY: validated non-shell, non-Flare HWND.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            let ok = poll_until(Duration::from_millis(320), || unsafe {
+                IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool()
+            });
+            if !ok {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+                }
+                let ok2 = poll_until(Duration::from_millis(320), || unsafe {
+                    IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool()
+                });
+                if !ok2 {
+                    return Err(format!("window: minimize did not minimize \"{label}\""));
+                }
+            }
+            Ok(format!("minimized: {label}"))
+        }
+        "maximize" => {
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+            bring_hwnd_foreground(hwnd);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            let ok = poll_until(Duration::from_millis(250), || {
+                is_window_maximized_or_filling_workarea(hwnd)
+            });
+            if !ok {
+                // UWP/WinUI3 (e.g. ApplicationFrameWindow) and custom-chrome Electron apps
+                // often respond cleanly to WM_SYSCOMMAND(SC_MAXIMIZE) when ShowWindow is ignored.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MAXIMIZE as usize), LPARAM(0));
+                }
+                let ok2 = poll_until(Duration::from_millis(350), || {
+                    is_window_maximized_or_filling_workarea(hwnd)
+                });
+                if !ok2 {
+                    return Err(format!("window: maximize did not maximize \"{label}\""));
+                }
+            }
+            Ok(format!("maximized: {label}"))
+        }
+        "restore" => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            bring_hwnd_foreground(hwnd);
+            let ok = poll_until(Duration::from_millis(320), || unsafe {
+                !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool()
+            });
+            if !ok {
+                return Err(format!("window: restore did not restore \"{label}\""));
+            }
+            Ok(format!("restored: {label}"))
+        }
+        "close" => {
+            // Cleanly request window close (handles Spotify, Discord, UWP, Win32, Electron).
+            // Never declares success unless the window is actually destroyed or hidden!
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let closed = poll_until(Duration::from_millis(380), || unsafe {
+                !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool()
+            });
+            if !closed {
+                bring_hwnd_foreground(hwnd);
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+                }
+                let closed2 = poll_until(Duration::from_millis(450), || unsafe {
+                    !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool()
+                });
+                if !closed2 {
+                    return Err(format!("window: close did not close \"{label}\""));
+                }
+            }
+            Ok(format!("closed: {label}"))
+        }
+        _ => Err(format!("window: unsupported action \"{action}\"")),
     }
-    Ok(format!("{action}: {label}"))
+}
+
+fn is_browser_process(pid: u32) -> bool {
+    let Some(path) = probe::image_path(pid) else {
+        return false;
+    };
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_ascii_lowercase();
+    matches!(
+        file.as_str(),
+        "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "zen.exe"
+            | "waterfox.exe"
+    )
+}
+
+fn send_key_chord(vks: &[u16]) -> bool {
+    let mut records: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
+    for &vk in vks {
+        records.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: crate::keys::EXTRA_INFO,
+                },
+            },
+        });
+    }
+    for &vk in vks.iter().rev() {
+        records.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: crate::keys::EXTRA_INFO,
+                },
+            },
+        });
+    }
+    // SAFETY: valid array of INPUT structs.
+    unsafe { SendInput(&records, std::mem::size_of::<INPUT>() as i32) as usize == records.len() }
+}
+
+/// Generic browser tab action (`new` | `close` | `next` | `previous` | `reopen`)
+/// restricted strictly to verified browser foreground windows, with title-change
+/// postcondition verification!
+fn apply_tab_action(action: &str) -> Result<String, String> {
+    // SAFETY: plain read of foreground HWND.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return Err("tab: no active browser window".into());
+    }
+    let (pid, _) = probe::owner_of(fg);
+    if !is_browser_process(pid) {
+        return Err("tab: foreground window is not a web browser; focus the browser first".into());
+    }
+    let before_title = probe::title(fg.0 as isize);
+    const VK_CONTROL: u16 = 0x11;
+    const VK_SHIFT: u16 = 0x10;
+    const VK_TAB: u16 = 0x09;
+    const VK_T: u16 = 0x54;
+    const VK_W: u16 = 0x57;
+    let chord: &[u16] = match action {
+        "new" => &[VK_CONTROL, VK_T],
+        "close" => &[VK_CONTROL, VK_W],
+        "next" => &[VK_CONTROL, VK_TAB],
+        "previous" => &[VK_CONTROL, VK_SHIFT, VK_TAB],
+        "reopen" => &[VK_CONTROL, VK_SHIFT, VK_T],
+        _ => return Err(format!("tab: unsupported action \"{action}\"")),
+    };
+    if !send_key_chord(chord) {
+        return Err("tab: Windows blocked shortcut input".into());
+    }
+    let mut after_title = before_title.clone();
+    let changed = poll_until(Duration::from_millis(550), || {
+        // SAFETY: read-only window check.
+        if !unsafe { IsWindow(Some(fg)).as_bool() && IsWindowVisible(fg).as_bool() } {
+            after_title = "(window closed)".into();
+            return true;
+        }
+        let now_title = probe::title(fg.0 as isize);
+        if now_title != before_title {
+            after_title = now_title;
+            return true;
+        }
+        false
+    });
+    if !changed {
+        return Ok(format!("tab {action}: title unchanged ({before_title})"));
+    }
+    Ok(format!("tab {action}: {after_title}"))
 }
 
 fn parse_window_directive(raw: &str) -> Option<(&str, Option<&str>)> {
@@ -266,11 +512,24 @@ fn parse_window_directive(raw: &str) -> Option<(&str, Option<&str>)> {
         ("maximize", r)
     } else if let Some(r) = raw.strip_prefix("__win_restore__") {
         ("restore", r)
+    } else if let Some(r) = raw.strip_prefix("__win_close__") {
+        ("close", r)
     } else {
         return None;
     };
     let target = rest.trim();
     Some((action, (!target.is_empty()).then_some(target)))
+}
+
+fn parse_tab_directive(raw: &str) -> Option<&str> {
+    match raw {
+        "__tab_new__" => Some("new"),
+        "__tab_close__" => Some("close"),
+        "__tab_next__" => Some("next"),
+        "__tab_previous__" => Some("previous"),
+        "__tab_reopen__" => Some("reopen"),
+        _ => None,
+    }
 }
 
 fn minimize_foreground() -> Result<String, String> {
@@ -564,10 +823,13 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
         return Err("bad_command: invalid open target".into());
     }
 
-    // 0. Generic OS window directives (`window:minimize`, `window:minimize:<app>`,
-    //    `window:maximize`, `window:restore`) — never subject to 5s open dedup!
+    // 0. Generic OS window & browser tab directives — verified postconditions,
+    //    never subject to 5s open dedup!
     if let Some((action, target)) = parse_window_directive(name) {
         return apply_window_action(action, target);
+    }
+    if let Some(tab_act) = parse_tab_directive(name) {
+        return apply_tab_action(tab_act);
     }
 
     let dkey = dedup_key(name);
@@ -659,7 +921,15 @@ mod tests {
         );
         assert_eq!(parse_window_directive("__win_maximize__"), Some(("maximize", None)));
         assert_eq!(parse_window_directive("__win_restore__ Chrome"), Some(("restore", Some("Chrome"))));
+        assert_eq!(parse_window_directive("__win_close__ Spotify"), Some(("close", Some("Spotify"))));
         assert_eq!(parse_window_directive("__win_unknown__"), None);
         assert_eq!(parse_window_directive("https://example.com"), None);
+
+        assert_eq!(parse_tab_directive("__tab_new__"), Some("new"));
+        assert_eq!(parse_tab_directive("__tab_close__"), Some("close"));
+        assert_eq!(parse_tab_directive("__tab_next__"), Some("next"));
+        assert_eq!(parse_tab_directive("__tab_previous__"), Some("previous"));
+        assert_eq!(parse_tab_directive("__tab_reopen__"), Some("reopen"));
+        assert_eq!(parse_tab_directive("__tab_bad__"), None);
     }
 }

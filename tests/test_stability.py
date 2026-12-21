@@ -293,3 +293,75 @@ def test_reliability_scenarios_minimize_scroll_focus_memory_and_stop():
 
     asyncio.run(run())
 
+
+def test_regression_window_close_spotify_maximize_whatsapp_tabs_chat_and_privacy():
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from freefall.live.resolve import Resolver
+
+    def make_jpeg(color=(240, 240, 245), box=False):
+        im = Image.new("RGB", (320, 200), color)
+        if box:
+            ImageDraw.Draw(im).rectangle([20, 20, 260, 160], fill=(40, 130, 220))
+        buf = BytesIO()
+        im.save(buf, "JPEG", quality=75)
+        return buf.getvalue()
+
+    async def run():
+        session, agent = windows_agent()
+        f0 = make_jpeg()
+        f1 = make_jpeg(box=True)
+        f2 = make_jpeg(color=(35, 45, 65), box=True)
+        frames = [f1, f2, f0, f1, f2]
+        session.ring.push(Frame(f0, 1920, 1080, 0.0, seq=1, changed=True))
+
+        async def ok_changed(lines):
+            nxt = frames.pop(0) if frames else f2
+            session.ring.push(Frame(nxt, 1920, 1080, session.clock.now() + 0.01, seq=session.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = ok_changed
+
+        # 1. Exact Spotify close & WhatsApp maximize directives
+        r_close = await agent.tool_manage_window(action="close", target="Spotify")
+        assert r_close["ok"] and r_close["screen_changed"] is True
+        session.live_act.assert_awaited_with(['open "__win_close__ Spotify"'])
+
+        r_max = await agent.tool_manage_window(action="maximize", target="WhatsApp")
+        assert r_max["ok"] and r_max["screen_changed"] is True
+        session.live_act.assert_awaited_with(['open "__win_maximize__ WhatsApp"'])
+
+        # 2. Chrome tab open / switch / close without permission prompts
+        for tab_act in ("new", "next", "close"):
+            r_tab = await agent.tool_manage_tab(action=tab_act)
+            assert r_tab["ok"]
+            session.live_act.assert_awaited_with([f'open "__tab_{tab_act}__"'])
+
+        # 3. ZiDi RaJPuT chat: hint_px selects sidebar row (y=520), NEVER top chat header (y=55)!
+        cands = [
+            {"role": "text", "title": "ZiDi RaJPuT", "x": 520, "y": 40, "w": 160, "h": 30},   # top chat header (opens contact info!)
+            {"role": "text", "title": "ZiDi RaJPuT", "x": 90, "y": 505, "w": 150, "h": 30},   # left sidebar chat row
+            {"role": "text", "title": "New Home", "x": 60, "y": 180, "w": 120, "h": 28},      # YouTube Home sidebar
+        ]
+        m_chat = match_ax("ZiDi RaJPuT", cands, hint_px=(160, 520), frame_size=(1920, 1080))
+        assert m_chat and m_chat[0]["y"] == 505, m_chat
+
+        # 4. "New tab" at top tab bar (1200, 18) NEVER false-snaps to far-away YouTube "New Home" (60, 180)!
+        m_tab = match_ax("New tab", cands, hint_px=(1200, 18), frame_size=(1920, 1080))
+        assert m_tab is None, m_tab
+
+        # Full resolver fallback uses visual (1200, 18) cleanly when OCR rejects far-away false snap!
+        async def fake_ax():
+            return cands
+        agent.resolver = Resolver(fake_ax, None, session.ring.newest, ring=session.ring)
+        found_tab, err_tab = await agent._resolve_point("New tab", x=625, y=17)
+        assert err_tab is None and found_tab and found_tab.via == "vision-xy" and abs(found_tab.x - 1200) <= 2
+
+        # 5. Privacy hygiene: typed secret/message text is redacted in agent.trace and metrics.tool_calls!
+        await agent._on_event(LiveEvent("activity", active=True))
+        await agent._tool(LiveEvent("tool_call", name="type_text", call_id="p1", args={"text": "super-secret-msg"}))
+        assert "super-secret-msg" not in str(agent.trace)
+        assert "super-secret-msg" not in str(agent.metrics.tool_calls)
+
+    asyncio.run(run())
+
+

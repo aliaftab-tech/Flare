@@ -40,7 +40,10 @@ You continuously hear the user's live voice and watch their desktop screen (1 FP
 Operate purely through your generic computer-control tools by looking at the live screen and deciding the next step yourself:
 - SCREEN-FIRST REASONING: Always inspect the live screen before acting. Understand which window, tab, or input is currently focused. Only call `open_app` when the requested app is not already visible on screen.
 - VISIBLE MOUSE-FIRST INTERACTION: Always visibly move the cursor to the target before interacting. When typing into a search box, browser address bar, or text field, pass `target` and `(x, y)` directly to `type_text` (or call `click` first) so the cursor visibly moves to the field and verifies focus before typing — avoid blind keyboard shortcuts like `ctrl+l` when a visible input/address bar is on screen.
-- WINDOW CONTROLS: To minimize, maximize, or restore a window, ALWAYS call `manage_window(action="minimize"|"maximize"|"restore", target=...)` — never press `win+down` (which only un-maximizes maximized windows on Windows).
+- WINDOW & TAB CONTROLS:
+  - To minimize, maximize, restore, or close an app window cleanly (with real OS verification), ALWAYS call `manage_window(action="minimize"|"maximize"|"restore"|"close", target=...)` — never press `win+down` to minimize and never ask permission for routine requested window actions.
+  - To open, close, switch, or reopen browser tabs cleanly (with title-change verification), use `manage_tab(action="new"|"close"|"next"|"previous"|"reopen")` (or click a specific named tab in the tab bar).
+- STRICT SCOPE (DO ONLY WHAT WAS ASKED): When asked to open a contact/chat/item, click that item in the list and verify the active header/title matches the requested name — NEVER click the chat header, profile/contact info, or take extra unrequested actions, and NEVER send a message unless explicitly asked.
 - CONTROLLED SCROLLING: Use small controlled `scroll(direction, amount=2)` steps for normal scroll requests; use `scroll_continuous(active=true, ...)` only when the user asks for continuous scrolling, and stop immediately on any stop request.
 - CLICK ACCURACY: Pass both a short visible text label in `target` (for ~80 ms local OCR pixel lock) AND estimated `x`, `y` coordinates on a 0-1000 grid (0=top-left, 1000=bottom-right) for textless icons.
 - POST-ACTION VERIFICATION & ANTI-REPEAT: Every tool returns the fresh screen state (`screen_changed`, `active_window`, `recent_steps`). Read it before choosing the next step. Never blindly repeat an action that already ran or left the screen unchanged — adjust your approach or ask the user briefly with `say(...)`.
@@ -104,12 +107,23 @@ TOOLS = [
     ),
     ToolSpec(
         "manage_window",
-        'Minimize, maximize, or restore an application window cleanly at the OS level (genuinely minimizes even maximized windows). Optional `target` names a specific open window; omit for the active window.',
+        'Minimize, maximize, restore, or close an application window cleanly at the OS level with real state verification (genuinely minimizes maximized windows, maximizes UWP/Electron windows, and closes target windows like Spotify/Chrome). Optional `target` names a specific open window; omit for the active window.',
         {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["minimize", "maximize", "restore"]},
+                "action": {"type": "string", "enum": ["minimize", "maximize", "restore", "close"]},
                 "target": {"type": "string", "description": "Optional open window/app name; omit to act on the currently active window."},
+            },
+            "required": ["action"],
+        },
+    ),
+    ToolSpec(
+        "manage_tab",
+        "Open a new browser tab, close the current tab, switch to the next/previous tab, or reopen a closed tab in the active web browser (verifies tab title change cleanly without extra permission prompts).",
+        {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["new", "close", "next", "previous", "reopen"]},
             },
             "required": ["action"],
         },
@@ -699,6 +713,7 @@ class LiveAgent:
             "type_text": self.tool_type_text,
             "press_key": self.tool_press_key,
             "manage_window": self.tool_manage_window,
+            "manage_tab": self.tool_manage_tab,
             "scroll": self.tool_scroll,
             "move_mouse": self.tool_move_mouse,
             "drag": self.tool_drag,
@@ -713,7 +728,7 @@ class LiveAgent:
             "draw": self.tool_draw,
         }.get(ev.name)
         acting_tools = {
-            "act", "task", "click", "type_text", "press_key", "manage_window", "scroll", "move_mouse", "drag", "open_app"
+            "act", "task", "click", "type_text", "press_key", "manage_window", "manage_tab", "scroll", "move_mouse", "drag", "open_app"
         }
         try:
             spoken = self.user_text if transcript is None else transcript
@@ -767,11 +782,16 @@ class LiveAgent:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         done = self.s.clock.now()
         self.last_tool_t = done
+        safe_args = (
+            {k: (f"<redacted:{len(v)} chars>" if k == "text" and isinstance(v, str) else v) for k, v in ev.args.items()}
+            if isinstance(ev.args, dict)
+            else ev.args
+        )
         self.metrics.tool_calls.append(
-            {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))}
+            {"t": t0, "done_t": done, "name": ev.name, "args": safe_args, "ok": bool(result.get("ok", True))}
         )
         self.trace.append(
-            {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
+            {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": safe_args, "ok": bool(result.get("ok", True))}
         )
         await self._reply(ev, result)
 
@@ -825,14 +845,17 @@ class LiveAgent:
                 await s.label("Listening")
 
     def _pixel_changed(self, pre: Frame | None, post: Frame | None) -> tuple[bool, float]:
-        """Fast (~2ms) genuine pixel-diff verification between pre- and post-action frames."""
+        """Ultra-fast (~4ms via libjpeg 1/8 DCT draft decode) genuine pixel-diff
+        verification between pre- and post-action frames."""
         if post is None:
             return False, 0.0
         if pre is None or pre.seq == post.seq:
             return bool(post.changed), (1.0 if post.changed else 0.0)
         try:
             with Image.open(BytesIO(pre.jpeg)) as a, Image.open(BytesIO(post.jpeg)) as b:
-                frac, box = diff_box(a.convert("RGB"), b.convert("RGB"))
+                a.draft("L", (160, 160))
+                b.draft("L", (160, 160))
+                frac, box = diff_box(a.convert("L"), b.convert("L"))
                 return (box is not None and frac > 0.0005), round(frac, 4)
         except Exception:
             # Non-JPEG test stubs: fall back to frame metadata.
@@ -897,13 +920,18 @@ class LiveAgent:
         if self.frame_held(frame):
             return None, "Screen sharing is on hold"
         clean_target = (target or "").strip()
+        hint_px = self._norm_to_px(x, y, frame) if (x is not None and y is not None) else None
         if clean_target and self.resolver is not None and hasattr(self.resolver, "find_local"):
-            found = await self.resolver.find_local(clean_target)
+            try:
+                found = await self.resolver.find_local(
+                    clean_target, hint_px=hint_px, frame_size=(frame.width, frame.height)
+                )
+            except TypeError:
+                found = await self.resolver.find_local(clean_target)
             if found is not None:
                 return found, None
-        if x is not None and y is not None:
-            px, py = self._norm_to_px(x, y, frame)
-            return Found(px, py, clean_target or f"({px},{py})", "vision-xy", 0.0, 0.9), None
+        if hint_px is not None:
+            return Found(hint_px[0], hint_px[1], clean_target or f"({hint_px[0]},{hint_px[1]})", "vision-xy", 0.0, 0.9), None
         if clean_target and self.resolver is not None:
             found = await self.resolver.find(clean_target)
             if found is not None:
@@ -1057,8 +1085,8 @@ class LiveAgent:
 
     async def tool_manage_window(self, action: str = "minimize", target: str = "") -> dict:
         act = str(action).strip().lower()
-        if act not in {"minimize", "maximize", "restore"}:
-            return {"ok": False, "error": f"unsupported window action {action!r}; use minimize, maximize, or restore"}
+        if act not in {"minimize", "maximize", "restore", "close"}:
+            return {"ok": False, "error": f"unsupported window action {action!r}; use minimize, maximize, restore, or close"}
         pre_frame = self.s.ring.newest()
         clean_target = str(target or "").strip()
         directive = f"__win_{act}__ {clean_target}" if clean_target else f"__win_{act}__"
@@ -1066,6 +1094,14 @@ class LiveAgent:
         return await self._push_fresh_state(
             res, pre_frame=pre_frame, step_summary=f"window:{act}({clean_target or 'active'})", expect_change=True
         )
+
+    async def tool_manage_tab(self, action: str = "new") -> dict:
+        act = str(action).strip().lower()
+        if act not in {"new", "close", "next", "previous", "reopen"}:
+            return {"ok": False, "error": f"unsupported tab action {action!r}; use new, close, next, previous, or reopen"}
+        pre_frame = self.s.ring.newest()
+        res = await self._run_act([f'open "__tab_{act}__"'], local_center=False)
+        return await self._push_fresh_state(res, pre_frame=pre_frame, step_summary=f"tab:{act}", expect_change=True)
 
     async def tool_open_app(self, name: str = "") -> dict:
         clean = str(name).strip()

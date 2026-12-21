@@ -241,8 +241,28 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     return min(s, 1.0)
 
 
-def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
-    """Best AX candidate for a description, with ordinals ("second result")."""
+_CHROME_ICON_TARGETS = re.compile(
+    r"\b(?:new\s+tab|close\s+tab|plus|\+|back|forward|reload|refresh|minimize|maximize|close|mic|microphone|voice|attach)\b",
+    re.I,
+)
+
+
+def _cand_dist(c: dict, hint_px: tuple[int, int]) -> float:
+    cx = c.get("x", 0) + c.get("w", 0) * 0.5
+    cy = c.get("y", 0) + c.get("h", 0) * 0.5
+    return ((cx - hint_px[0]) ** 2 + (cy - hint_px[1]) ** 2) ** 0.5
+
+
+def match_ax(
+    target: str,
+    candidates: list[dict],
+    threshold: float = 0.5,
+    *,
+    hint_px: tuple[int, int] | None = None,
+    frame_size: tuple[int, int] | None = None,
+) -> tuple[dict, float] | None:
+    """Best AX/OCR candidate for a description, with ordinals ("second result")
+    and optional visual `hint_px` tie-breaking + false-snap protection."""
     toks = words(target)
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
@@ -260,7 +280,21 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if best < threshold:
         return None
     if ordinal is None:
-        # Equal matches: what sits in an open menu, popover, sheet or dialog
+        if hint_px is not None:
+            # Break near-ties (e.g. sidebar contact row vs top chat header, or
+            # tab bar vs page body) by closest Euclidean distance to the model's
+            # visual hint!
+            near_best = [(s, c) for s, c in scored if s >= best - 0.12]
+            s, c = min(near_best, key=lambda sc: (_cand_dist(sc[1], hint_px), -sc[0]))
+            # False-snap guard: never hijack a chrome/icon target ("New tab" +)
+            # to a random unrelated word far across the screen (e.g. YouTube Home)!
+            if frame_size and frame_size[0] > 0 and frame_size[1] > 0:
+                diag = (frame_size[0] ** 2 + frame_size[1] ** 2) ** 0.5
+                dist = _cand_dist(c, hint_px)
+                if dist > diag * 0.22 and (_CHROME_ICON_TARGETS.search(target) or s < 0.95):
+                    return None
+            return c, s
+        # Equal matches without hint: what sits in an open menu, popover, sheet or dialog
         # wins (it is on top; the one behind may be covered), then the higher.
         s, c = max(scored, key=lambda sc: (sc[0], bool(sc[1].get("layer")), -sc[1].get("y", 0)))
         return c, s
@@ -616,7 +650,13 @@ class Resolver:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def find_local(self, target: str) -> Found | None:
+    async def find_local(
+        self,
+        target: str,
+        *,
+        hint_px: tuple[int, int] | None = None,
+        frame_size: tuple[int, int] | None = None,
+    ) -> Found | None:
         """Fast local-only lookup (OS UIA + native WinRT OCR, ~15-80ms, zero cloud calls)."""
         if self.ax_query is None:
             return None
@@ -638,7 +678,7 @@ class Resolver:
                 self._ax_cache_cands = cands
         if not cands:
             return None
-        m = match_ax(target, cands)
+        m = match_ax(target, cands, hint_px=hint_px, frame_size=frame_size)
         if m:
             c, s = m
             self.stats["ax"] += 1
