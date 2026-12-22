@@ -35,8 +35,11 @@ from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .context import (
     ConversationContext,
     NoteRecord,
+    extract_ordinal,
     extract_tab_title,
     is_browser_window,
+    is_current_selection_ref,
+    is_windows_shell_window,
     tab_title_matches,
     title_suggests_unsaved,
 )
@@ -49,10 +52,12 @@ Operate purely through your generic computer-control tools by looking at the liv
 - SCREEN-FIRST REASONING: Always inspect the live screen before acting. Understand which window, tab, or input is currently focused. Only call `open_app` when the requested app is not already visible on screen.
 - VISIBLE MOUSE-FIRST INTERACTION: Always visibly move the cursor to the target before clicking or typing into controls. When typing into a search box, browser address bar, or text field, pass `target` and `(x, y)` directly to `type_text` (or call `click` first) so the cursor visibly moves to the field and verifies focus before typing — avoid blind keyboard shortcuts like `ctrl+l` when a visible input/address bar is on screen. (Do NOT click or type into any app when placing on-screen answer boxes with `show_note`.)
 - WINDOW & TAB CONTROLS & EXISTING-WINDOW REUSE:
-  - To switch to an ALREADY-OPEN window without launching a new instance or profile chooser, ALWAYS call `manage_window(action="focus", target=...)` (e.g. `target="Chrome"` or a title fragment) — never spawn a duplicate profile picker when the app is already open.
-  - To minimize, maximize, restore, or close an app window cleanly (with real OS verification), ALWAYS call `manage_window(action="minimize"|"maximize"|"restore"|"close", target=...)` — never press `win+down` to minimize and never ask permission for routine requested window actions. Never close unrelated or unsaved work.
-  - To open, switch to, close, or reopen browser tabs cleanly (with title verification), use `manage_tab(action="new"|"close"|"next"|"previous"|"reopen"|"switch", target=..., window=...)`. Pass `target` whenever the user names a specific tab or refers to `"previous"` / `"last_opened"` so Flare verifies the right tab before closing or switching. If a referent is genuinely ambiguous, ask briefly via `say(...)` instead of guessing.
-- CONVERSATIONAL CONTEXT & FOLLOW-UP CORRECTIONS: Track `context` (`active_window`, `previous_window`, `current_tab`, `previous_tab`, `opened_tabs`, `active_notes`) returned in tool results so follow-up corrections ("no, the previous tab", "the Chrome window already open", "close the other one") act on the exact intended window or tab.
+  - To open or switch to an app (especially instead of clicking packed Windows taskbar icons where adjacent icons sit ~40 px apart), ALWAYS prefer `manage_window(action="focus", target=...)` for already-open windows or `open_app(name=...)` to launch/focus — never guess raw taskbar coordinates.
+  - To open a website in a new tab, call `open_app("https://...")` directly (or navigate in the current blank New Tab) — do NOT open a blank tab with `manage_tab("new")` and THEN also spawn a second tab with `open_app`.
+  - To minimize, maximize, restore, or close an app window cleanly (with real OS verification), ALWAYS call `manage_window(action="minimize"|"maximize"|"restore"|"close", target=...)` — never click near video players or press `win+down` to minimize, and never ask permission for routine requested window actions. Never close unrelated or unsaved work.
+  - To open, switch to, close, or reopen browser tabs cleanly (with title verification), use `manage_tab(action="new"|"close"|"next"|"previous"|"reopen"|"switch", target=..., window=...)`. Pass `target` whenever the user names a specific tab, gives an ordinal (`"first"`, `"second"`, `"last"`, `"pehla"`, `"dusra"`), or refers to the current/previous tab (`"current"`, `"ye wala"`, `"previous"`, `"last_opened"`). If a referent is genuinely ambiguous, ask briefly via `say(...)` instead of guessing.
+- DESTINATION-AWARE TYPING & VERIFICATION: When asked to type or search inside a specific app or browser, pass `window` to `type_text` and target that app's own address/search bar — NEVER type into Windows Taskbar Search unless explicitly asked. After typing, inspect `verified`, `screen_changed`, and `active_window`; if `verified` is false or `wrong_destination` is true, report uncertainty honestly or recover rather than claiming success.
+- CONVERSATIONAL CONTEXT, ORDINALS & BUSY SAFETY: Understand natural English and Urdu/Hinglish (`pehla`/`first`, `dusra`/`second`, `ye wala`/`this one`, `pichla`/`previous`). Track `context` (`active_window`, `previous_window`, `current_tab`, `previous_tab`, `opened_tabs`, `active_notes`) across turns. Never re-send a close or new-tab action while a confirmation review or prior action is already busy.
 - ON-SCREEN ANSWER BOXES (NEVER TYPE ANSWERS INTO OTHER APPS): When the user asks a visual question, critique, review, or explanation about what is on screen, use `show_note(action="show"|"update"|"dismiss"|"clear", id=..., title=..., text=..., x=..., y=..., anchor_target=...)` to place concise, legible, high-contrast text boxes on Flare's transparent overlay near the relevant regions (you can place multiple distinct boxes with different `id`s, update them in-place, or dismiss/clear stale boxes). NEVER type an answer into another application's text box unless the user explicitly asks you to type/write there.
 - STRICT SCOPE (DO ONLY WHAT WAS ASKED): When asked to open a contact/chat/item, click that item in the list and verify the active header/title matches the requested name — NEVER click the chat header, profile/contact info, or take extra unrequested actions, and NEVER send a message unless explicitly asked.
 - CONTROLLED SCROLLING: Use small controlled `scroll(direction, amount=2)` steps for normal scroll requests; use `scroll_continuous(active=true, ...)` only when the user asks for continuous scrolling, and stop immediately on any stop request.
@@ -90,11 +95,11 @@ _ICON_ONLY_TARGET_RE = re.compile(
 TOOLS = [
     ToolSpec(
         "click",
-        "Click a visible UI element or screen point. Provide a short visible text label in `target` (if any) AND estimated `x`, `y` on a 0-1000 normalized grid (0=top-left, 1000=bottom-right). Set `sends_message=true` whenever clicking will send a message, email, or post.",
+        "Click a visible UI element or screen point. ALWAYS pass the element's visible text in `target` whenever ANY text is shown (contact name, profile name, button/filter label — locks exact local OCR pixels instead of coarse coordinates) AND estimated `x`, `y` on a 0-1000 normalized grid. Set `sends_message=true` whenever clicking will send a message, email, or post.",
         {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Short visible text or icon description (1-3 words)."},
+                "target": {"type": "string", "description": "Visible text label (e.g. contact/profile/button name) — always include when any text is visible."},
                 "x": {"type": "integer", "description": "Horizontal coordinate 0..1000 (left to right)."},
                 "y": {"type": "integer", "description": "Vertical coordinate 0..1000 (top to bottom)."},
                 "button": {"type": "string", "enum": ["left", "right"], "description": "Mouse button (default left)."},
@@ -105,11 +110,12 @@ TOOLS = [
     ),
     ToolSpec(
         "type_text",
-        "Visibly focus an input field (when `target` or `x`,`y` is provided, moves the mouse there and clicks first to guarantee focus) and type text. Optionally set `submit=true` to press Enter afterwards. Set `sends_message=true` if submitting sends a message, email, or post.",
+        "Visibly focus an input field (when `window` is provided, focuses that already-open app window first; when `target` or `x`,`y` is provided, moves the mouse there and clicks first to guarantee focus) and type text. Optionally set `submit=true` to press Enter afterwards. Set `sends_message=true` if submitting sends a message, email, or post.",
         {
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "Exact text to type."},
+                "window": {"type": "string", "description": "Optional destination app/window name to focus and verify before typing (e.g. 'Chrome', 'Notepad')."},
                 "target": {"type": "string", "description": "Optional visible label of the input/search box to click and focus first."},
                 "x": {"type": "integer", "description": "Optional 0..1000 horizontal coordinate of the input box to click first."},
                 "y": {"type": "integer", "description": "Optional 0..1000 vertical coordinate of the input box to click first."},
@@ -294,6 +300,16 @@ class LiveMetrics:
     interrupts: int = 0
     errors: list[str] = field(default_factory=list)
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
+    speech_to_tool_ms: list[float] = field(default_factory=list)
+    tool_exec_ms: list[float] = field(default_factory=list)
+
+
+def _percentile(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(round((p / 100.0) * (len(s) - 1)))))
+    return round(s[idx], 2)
 
 
 def pcm_rms(pcm: bytes) -> float:
@@ -419,6 +435,12 @@ def act_denied(status: str) -> bool:
     return (_trailing_group(text) or "").startswith("denied")
 
 
+def _is_timeout_error(status: str) -> bool:
+    """True when an execution status indicates an acknowledgement or network timeout."""
+    low = (status or "").strip().casefold()
+    return any(tok in low for tok in ("no acknowledgement", "timed out", "timeout", "time limit"))
+
+
 def act_failed(status: str) -> bool:
     """True when one `act` result says that line did not run.
 
@@ -506,6 +528,11 @@ class LiveAgent:
         # denied one (waiting on act_lock) sees it change and does not run.
         self.denials = 0
         self.last_act_t: float | None = None
+        self._last_verified_frame: Frame | None = None
+        self._awaiting_confirm = False
+        self._active_family: str | None = None
+        self._recent_family_done: dict[str, float] = {}
+        self._last_user_final_t = -1e9
         self.agent_text = ""
         self.user_text = ""
         self.direct_handled = False
@@ -535,6 +562,8 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
+        if self.resolver is not None and hasattr(self.resolver, "cancel_prefetch"):
+            self.resolver.cancel_prefetch()
         self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
@@ -721,6 +750,7 @@ class LiveAgent:
                 self.unchanged_streak = 0
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             if ev.final and self.user_text.strip():
+                self._last_user_final_t = s.clock.now()
                 self.ctx.record_utterance(self.user_text)
                 cur_win = self._active_window()
                 if cur_win:
@@ -766,8 +796,23 @@ class LiveAgent:
             if ev.active:
                 self.user_text = ""
                 self.direct_handled = False
-                self.handled_actions.clear()
+                # Do NOT clear handled_actions while a confirmation review or acting
+                # command is still in flight — otherwise repeating a phrase while
+                # looking at a Ctrl+W review queues a stale duplicate!
+                if not self.act_lock.locked() and not self._awaiting_confirm and not getattr(s, "awaiting_confirm", False):
+                    self.handled_actions.clear()
                 self.unchanged_streak = 0
+                # Parallel non-mutating context prefetch alongside speech processing:
+                # warm the local AX/OCR cache while the user speaks so the incoming
+                # tool call hits 0 ms cache instead of paying serial IPC/OCR latency!
+                newest = s.ring.newest()
+                if (
+                    self.resolver is not None
+                    and hasattr(self.resolver, "prefetch")
+                    and newest is not None
+                    and not self.frame_held(newest)
+                ):
+                    self.resolver.prefetch()
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
@@ -821,6 +866,8 @@ class LiveAgent:
         voice, and refuse its tool calls until the user speaks again."""
         s = self.s
         self.heard_stop = True
+        if self.resolver is not None and hasattr(self.resolver, "cancel_prefetch"):
+            self.resolver.cancel_prefetch()
         self.playing_until = NOT_PLAYING
         self.agent_text = ""
         if self.ctx.clear_notes() > 0:
@@ -830,6 +877,26 @@ class LiveAgent:
         await s.stop()
 
     # ------------------------------------------------------------------- tools
+    @staticmethod
+    def _action_family(name: str, args: dict[str, Any]) -> str:
+        """Canonical family key used to coalesce overlapping/stale duplicates
+        (e.g. a second Ctrl+W review or duplicate new-tab while one is already
+        in flight or awaiting confirmation)."""
+        if name == "press_key":
+            k = str(args.get("key") or "").lower().replace(" ", "")
+            if k in {"ctrl+w", "control+w", "ctrl+f4", "control+f4", "cmd+w"}:
+                return "tab:close"
+            if k in {"ctrl+t", "control+t", "cmd+t"}:
+                return "tab:new"
+            if k in {"alt+f4", "cmd+q", "ctrl+q", "control+q"}:
+                return "window:close"
+            return f"press:{k}"
+        if name == "manage_tab":
+            return f"tab:{str(args.get('action') or 'new').strip().lower()}"
+        if name == "manage_window":
+            return f"window:{str(args.get('action') or 'minimize').strip().lower()}"
+        return name
+
     async def _tool(self, ev: LiveEvent, transcript: str | None = None) -> None:
         t0 = self.s.clock.now()
         self.last_tool_t = t0
@@ -885,16 +952,42 @@ class LiveAgent:
                     "error": "Bare 'skip' is ambiguous and no Skip Ad button is visible. Asked the user to clarify.",
                 }
             elif ev.name in acting_tools:
-                # Per-turn anti-repeat guard across ALL generic acting tools: prevents
-                # the model from forgetting an action just ran and repeating it blindly.
+                # Per-turn anti-repeat guard + busy/confirm overlap coalescing:
+                # prevents stale duplicate Ctrl+W reviews or accidental double new-tabs
+                # while keeping intentional consecutive commands fast and responsive.
                 args = ev.args
                 if ev.name == "act":
                     lines = args.get("lines", [])
                     if isinstance(lines, str):
                         lines = lines.splitlines()
                     args = [line.strip() for line in lines if line.strip()]
+                family = self._action_family(ev.name, ev.args if isinstance(ev.args, dict) else {})
+                in_confirm = self._awaiting_confirm or bool(getattr(self.s, "awaiting_confirm", False))
+                now_t = self.s.clock.now()
+                recent_done_t = self._recent_family_done.get(family)
+                stale_overlap = (
+                    family in {"tab:close", "tab:new", "window:close"}
+                    and recent_done_t is not None
+                    and (now_t - recent_done_t) < 1.25
+                    and self._last_user_final_t <= recent_done_t
+                )
                 key = json.dumps([ev.name, args], sort_keys=True)
-                if key in self.handled_actions:
+                if in_confirm:
+                    result = {
+                        "ok": False,
+                        "busy": True,
+                        "awaiting_confirmation": True,
+                        "duplicate_suppressed": True,
+                        "error": "A confirmation review is already waiting for the user; skipped overlapping action.",
+                    }
+                elif self.act_lock.locked() and self._active_family == family:
+                    result = {
+                        "ok": False,
+                        "busy": True,
+                        "duplicate_suppressed": True,
+                        "error": f"An identical {family} action is already in progress; skipped duplicate.",
+                    }
+                elif stale_overlap or key in self.handled_actions:
                     result = {
                         "ok": True,
                         "duplicate_suppressed": True,
@@ -903,8 +996,27 @@ class LiveAgent:
                     }
                 else:
                     self.handled_actions.add(key)
-                    result = await handler(**ev.args)
-                    if result.get("error") == QUEUED_AFTER_DENY:
+                    prev_fam = self._active_family
+                    self._active_family = family
+                    try:
+                        result = await handler(**ev.args)
+                    finally:
+                        self._active_family = prev_fam
+                    if result.get("ok") and family in {"tab:close", "tab:new", "window:close"}:
+                        self._recent_family_done[family] = self.s.clock.now()
+                    # NEVER unlock handled_actions after a timeout, unconfirmed ack, or
+                    # generic unchanged click: prevents blind replay on timeout and keeps
+                    # the same-turn anti-repeat guard intact! Only unlock when queued
+                    # behind a denial or when a verified transient control stayed visible.
+                    if (
+                        result.get("error") == QUEUED_AFTER_DENY
+                        or (
+                            result.get("target_still_present") is True
+                            and not result.get("timed_out")
+                            and not result.get("unconfirmed")
+                            and not result.get("do_not_replay")
+                        )
+                    ):
                         self.handled_actions.discard(key)
             else:
                 result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
@@ -923,6 +1035,14 @@ class LiveAgent:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         done = self.s.clock.now()
         self.last_tool_t = done
+        exec_ms = round(max(0.0, (done - t0) * 1000.0), 2)
+        self.metrics.tool_exec_ms.append(exec_ms)
+        if len(self.metrics.tool_exec_ms) > 128:
+            self.metrics.tool_exec_ms = self.metrics.tool_exec_ms[-128:]
+        if self._last_user_final_t > 0 and 0.0 <= (t0 - self._last_user_final_t) <= 30.0:
+            self.metrics.speech_to_tool_ms.append(round((t0 - self._last_user_final_t) * 1000.0, 2))
+            if len(self.metrics.speech_to_tool_ms) > 128:
+                self.metrics.speech_to_tool_ms = self.metrics.speech_to_tool_ms[-128:]
         safe_args = (
             {k: (f"<redacted:{len(v)} chars>" if k == "text" and isinstance(v, str) else v) for k, v in ev.args.items()}
             if isinstance(ev.args, dict)
@@ -968,6 +1088,7 @@ class LiveAgent:
         if not hasattr(s, "request"):
             return True
         key = uuid.uuid4().hex
+        self._awaiting_confirm = True
         if hasattr(s, "label"):
             await s.label("Waiting for you")
         try:
@@ -982,6 +1103,7 @@ class LiveAgent:
             )
             return approved is True
         finally:
+            self._awaiting_confirm = False
             if hasattr(s, "label"):
                 await s.label("Listening")
 
@@ -1018,14 +1140,136 @@ class LiveAgent:
         return front.strip() if isinstance(front, str) else ""
 
     async def _find_local_once(
-        self, target: str, *, hint_px: tuple[int, int] | None = None, frame_size: tuple[int, int] | None = None
+        self,
+        target: str,
+        *,
+        hint_px: tuple[int, int] | None = None,
+        frame_size: tuple[int, int] | None = None,
+        active_window: str = "",
+        check_ambiguity: bool = False,
+        force_fresh: bool = False,
     ) -> Found | None:
         if not target or self.resolver is None or not hasattr(self.resolver, "find_local"):
             return None
         try:
-            return await self.resolver.find_local(target, hint_px=hint_px, frame_size=frame_size)
+            return await self.resolver.find_local(
+                target,
+                hint_px=hint_px,
+                frame_size=frame_size,
+                active_window=active_window,
+                check_ambiguity=check_ambiguity,
+                force_fresh=force_fresh,
+            )
         except TypeError:
-            return await self.resolver.find_local(target)
+            try:
+                return await self.resolver.find_local(target, hint_px=hint_px, frame_size=frame_size)
+            except TypeError:
+                return await self.resolver.find_local(target)
+
+    async def _inspect_timeout_outcome(
+        self,
+        res: dict[str, Any],
+        *,
+        pre_frame: Frame | None,
+        pre_window: str = "",
+        found: Found | None = None,
+        clean_target: str = "",
+        step_summary: str = "",
+    ) -> dict[str, Any]:
+        """When an action times out waiting for acknowledgement or frame confirmation,
+        NEVER blindly replay the click/keystroke — inspect native window, AX/OCR, and
+        frame state first, then report either verified recovery or honest failure."""
+        post_window = self._active_window()
+        if post_window:
+            self.ctx.observe_window(post_window)
+        window_changed = bool(pre_window and post_window and post_window != pre_window)
+        if window_changed:
+            out = {
+                **res,
+                "ok": True,
+                "verified": True,
+                "timed_out": True,
+                "recovered_from_timeout": True,
+                "do_not_replay": True,
+                "verification_via": "native_window",
+                "active_window": post_window,
+                "window_title_changed": True,
+                "note": "Acknowledgement timed out, but active window changed; action already took effect. Do NOT repeat.",
+            }
+            if step_summary:
+                self._record_step(step_summary, True, True)
+            return out
+
+        # Check fresh AX/OCR state when the target was a resolved accessible control
+        if (
+            found is not None
+            and found.via == "ax"
+            and self.resolver is not None
+            and hasattr(self.resolver, "find_local")
+        ):
+            if hasattr(self.resolver, "invalidate_cache"):
+                self.resolver.invalidate_cache()
+            post_frame = self.s.ring.newest()
+            fsize = (post_frame.width, post_frame.height) if post_frame is not None else None
+            lookup = found.element_id or found.raw_title or clean_target
+            still = await self._find_local_once(
+                lookup,
+                hint_px=(found.x, found.y),
+                frame_size=fsize,
+                active_window=post_window,
+                force_fresh=True,
+            )
+            if still is None:
+                out = {
+                    **res,
+                    "ok": True,
+                    "verified": True,
+                    "timed_out": True,
+                    "recovered_from_timeout": True,
+                    "do_not_replay": True,
+                    "verification_via": "native_ax",
+                    "target_still_present": False,
+                    "active_window": post_window,
+                    "note": "Acknowledgement timed out, but target control disappeared in fresh UI state; action already took effect. Do NOT repeat.",
+                }
+                if step_summary:
+                    self._record_step(step_summary, True, True)
+                return out
+
+        # Visual fallback only if a newer frame arrived after the action
+        latest = self.s.ring.newest()
+        if latest is not None and pre_frame is not None and latest.seq > pre_frame.seq and not self.frame_held(latest):
+            changed, frac = self._pixel_changed(pre_frame, latest)
+            if changed:
+                out = {
+                    **res,
+                    "ok": True,
+                    "verified": True,
+                    "timed_out": True,
+                    "recovered_from_timeout": True,
+                    "do_not_replay": True,
+                    "verification_via": "visual_diff",
+                    "screen_changed": True,
+                    "changed_pct": round(frac * 100.0, 2),
+                    "active_window": post_window,
+                    "note": "Acknowledgement timed out, but fresh screen pixels changed; inspect screen and do NOT blindly replay.",
+                }
+                if step_summary:
+                    self._record_step(step_summary, True, True)
+                return out
+
+        if step_summary:
+            self._record_step(step_summary, False, False)
+        return {
+            **res,
+            "ok": False,
+            "verified": False,
+            "timed_out": True,
+            "do_not_replay": True,
+            "verification_via": "unverified",
+            "active_window": post_window,
+            "error": "Action acknowledgement timed out and outcome could not be verified; do NOT replay the click or keystroke.",
+        }
 
     async def _has_visible_skip_ad(self) -> Found | None:
         """Check local OCR/UIA for an actual visible 'Skip Ad' / 'Skip' control."""
@@ -1045,16 +1289,43 @@ class LiveAgent:
         pre_window: str = "",
         step_summary: str = "",
         expect_change: bool = False,
+        native_verified: bool = False,
     ) -> dict:
-        """Wait for a non-stale screen frame after an action, verify real pixel change,
-        immediately push the fresh frame to the live model, and attach recent context."""
-        view = await self._fresh_view(changed=expect_change, timeout=0.65 if expect_change else 0.35)
+        """Wait for a non-stale screen frame after an action, verify via native window/AX
+        state first (skipping visual pixel-diff decode when native state already confirms
+        the outcome), push the fresh frame to the live model, and attach recent context."""
+        cached = self._last_verified_frame
+        self._last_verified_frame = None
+        if (
+            cached is not None
+            and not self.frame_held(cached)
+            and (self.last_act_t is None or cached.t > self.last_act_t)
+            and (not expect_change or cached.changed)
+        ):
+            view = cached
+        else:
+            view = await self._fresh_view(changed=expect_change, timeout=0.65 if expect_change else 0.35)
         if view is None:
             view = self.s.ring.newest()
+        front = self._active_window()
+        if front:
+            result["active_window"] = front
+            self.ctx.observe_window(front)
+        window_changed = bool(pre_window and front and front != pre_window)
+        if pre_window and front:
+            result["window_title_changed"] = window_changed
         changed = False
         changed_frac = 0.0
         if view is not None and not self.frame_held(view):
-            changed, changed_frac = self._pixel_changed(pre_frame, view)
+            if native_verified or window_changed:
+                changed = True
+                result["verification_via"] = result.get("verification_via") or (
+                    "native_window" if window_changed else "native_ax"
+                )
+            else:
+                changed, changed_frac = self._pixel_changed(pre_frame, view)
+                result["verification_via"] = "visual_diff" if changed else "unverified"
+                result["changed_pct"] = round(changed_frac * 100.0, 2)
             try:
                 if await self.backend.send_frame(view):
                     self.metrics.frames_sent += 1
@@ -1062,15 +1333,9 @@ class LiveAgent:
                 pass
             result["frame_seq"] = view.seq
             result["screen_changed"] = changed
-            result["changed_pct"] = round(changed_frac * 100.0, 2)
         else:
             result["screen_changed"] = False
-        front = self._active_window()
-        if front:
-            result["active_window"] = front
-            self.ctx.observe_window(front)
-        if pre_window and front:
-            result["window_title_changed"] = (front != pre_window)
+            result.setdefault("verification_via", "native_window" if window_changed else "unverified")
         if step_summary:
             self._record_step(step_summary, changed, bool(result.get("ok")))
         if self.recent_steps:
@@ -1086,7 +1351,12 @@ class LiveAgent:
         return result
 
     async def _resolve_point(
-        self, target: str = "", x: int | float | None = None, y: int | float | None = None
+        self,
+        target: str = "",
+        x: int | float | None = None,
+        y: int | float | None = None,
+        *,
+        check_ambiguity: bool = False,
     ) -> tuple[Found | None, str | None]:
         """Resolve a target to pixel coordinates with a zero-overhead fast path on
         ready screens, and intelligent bounded waiting + target-stability + focus
@@ -1131,7 +1401,13 @@ class LiveAgent:
         # If the named target is ALREADY visibly present in local UIA/OCR, trust it
         # immediately even on clean minimalist light/dark pages (e.g. google.com).
         if clean_target and has_resolver:
-            found = await self._find_local_once(clean_target, hint_px=hint_px, frame_size=(frame.width, frame.height))
+            found = await self._find_local_once(
+                clean_target,
+                hint_px=hint_px,
+                frame_size=(frame.width, frame.height),
+                active_window=pre_window,
+                check_ambiguity=check_ambiguity,
+            )
             if found is not None:
                 return found, None
 
@@ -1261,11 +1537,90 @@ class LiveAgent:
                 return {"ok": False, "denied": True, "error": "User cancelled sending message. Do not retry."}
         pre_frame = self.s.ring.newest()
         pre_window = self._active_window()
-        found, err = await self._resolve_point(clean_target, x, y)
+        # Fast-path packed taskbar safety (0 ms wait): if the model aimed at the
+        # bottom Windows taskbar strip (y >= 930 on 0..1000 grid) for a named app,
+        # never stall waiting for OCR on icon-only taskbar tiles or risk clicking
+        # an adjacent icon — launch/focus via OS `open_app` immediately!
+        if (
+            clean_target
+            and y is not None
+            and float(y) >= 930.0
+            and not _DISMISSIBLE_TARGET_RE.search(clean_target)
+            and not clean_target.lower().startswith(("start", "taskbar", "search", "system tray"))
+        ):
+            app_res = await self.tool_open_app(clean_target)
+            app_res["redirected_via"] = "open_app"
+            return app_res
+        found, err = await self._resolve_point(clean_target, x, y, check_ambiguity=True)
         if err or found is None:
             out: dict[str, Any] = {"ok": False, "error": err or "target not found"}
             out.update(getattr(self, "_last_resolve_meta", {}))
             return out
+        # Genuine ambiguity guard: if 2+ distinct spatially separated controls tie
+        # with no ordinal and no decisive visual hint, ask one short clarification
+        # instead of guessing!
+        if found.ambiguous:
+            choices = list(found.ambiguous)
+            msg = f"Multiple '{clean_target}' controls are visible. Which one — e.g. first or second?"
+            await self.s.emit("say", text=msg)
+            return {
+                "ok": False,
+                "needs_clarification": True,
+                "matches": choices,
+                "error": f"Multiple matching controls for {clean_target!r}; asked user to clarify instead of guessing.",
+            }
+        # If the model omitted `target` and sent raw coordinates, check whether the
+        # user's own utterance cleanly matches a visible local OCR/UIA element (e.g.
+        # a named profile card or contact row) so coarse coordinates never click the
+        # neighboring card!
+        if (
+            not clean_target
+            and found.via == "vision-xy"
+            and self.user_text.strip()
+            and pre_frame is not None
+            and self.resolver is not None
+            and hasattr(self.resolver, "find_local")
+        ):
+            hint_px = (found.x, found.y)
+            utt_found = await self._find_local_once(
+                self.user_text.strip(),
+                hint_px=hint_px,
+                frame_size=(pre_frame.width, pre_frame.height),
+                active_window=pre_window,
+            )
+            if utt_found is not None and utt_found.score >= 0.85:
+                found = utt_found
+                clean_target = self.user_text.strip()
+        # Taskbar-icon safety: if the model aimed coarse vision-xy at the packed
+        # bottom Windows taskbar (y >= 93%) for a named app, never risk clicking an
+        # adjacent icon — launch/focus via OS instead!
+        if (
+            found.via == "vision-xy"
+            and clean_target
+            and pre_frame is not None
+            and pre_frame.height > 0
+            and found.y >= pre_frame.height * 0.93
+            and not _DISMISSIBLE_TARGET_RE.search(clean_target)
+            and not clean_target.lower().startswith(("start", "taskbar", "search", "system tray"))
+        ):
+            app_res = await self.tool_open_app(clean_target)
+            app_res["redirected_via"] = "open_app"
+            return app_res
+        # Revalidate prefetched/resolved target if the screen frame advanced before acting!
+        if found.via == "ax" and self.resolver is not None and hasattr(self.resolver, "revalidate"):
+            cur_f = self.s.ring.newest()
+            fsize = (cur_f.width, cur_f.height) if cur_f is not None else None
+            reval = await self.resolver.revalidate(
+                found, target=clean_target, frame_size=fsize, active_window=self._active_window()
+            )
+            if reval is None:
+                return {
+                    "ok": False,
+                    "stale_target": True,
+                    "verified": False,
+                    "error": f"Target {clean_target or found.raw_title!r} disappeared before clicking; paused instead of clicking stale coordinates.",
+                }
+            found = reval
         # Pre-action focus recheck immediately before moving/clicking!
         now_window = self._active_window()
         if pre_window and now_window and pre_window != now_window:
@@ -1284,16 +1639,31 @@ class LiveAgent:
             line = f"click {found.x} {found.y}{suffix}"
         res = await self._run_act([line], local_center=False)
         res["via"] = found.via
+        if found.element_id:
+            res["element_id"] = found.element_id
+        if res.get("timed_out") or res.get("unconfirmed"):
+            return await self._inspect_timeout_outcome(
+                res,
+                pre_frame=pre_frame,
+                pre_window=pre_window,
+                found=found,
+                clean_target=clean_target,
+                step_summary=f"click({clean_target or f'{found.x},{found.y}'})",
+            )
         if getattr(self, "_last_resolve_meta", None):
             res.update({k: v for k, v in self._last_resolve_meta.items() if k in {"waited_ms", "stabilized"}})
         res = await self._push_fresh_state(
             res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"click({clean_target or f'{found.x},{found.y}'})"
         )
-        # Semantic post-click verification for dismissible controls (e.g. "Skip Ad", "Close"):
-        # playing video motion changes whole-frame pixels constantly, so verify the target
-        # actually disappeared instead of trusting video pixel churn!
+        # Semantic post-click verification for dismissible transient controls (e.g.
+        # "Skip", "Skip Ad", "Close", "Dismiss"): playing video motion changes whole-frame
+        # pixels constantly, so verify the target actually disappeared! If it is still
+        # visible after the first click (e.g. first click focused an animated video overlay),
+        # perform at most 1 bounded safe re-click at the fresh OCR coordinates and re-verify.
         if (
             res.get("ok")
+            and not res.get("timed_out")
+            and not res.get("unconfirmed")
             and found.via == "ax"
             and clean_target
             and _DISMISSIBLE_TARGET_RE.search(clean_target)
@@ -1304,19 +1674,55 @@ class LiveAgent:
                 self.resolver.invalidate_cache()
             post_frame = self.s.ring.newest()
             fsize = (post_frame.width, post_frame.height) if post_frame is not None else None
-            still = await self._find_local_once(clean_target, hint_px=(found.x, found.y), frame_size=fsize)
+            still = await self._find_local_once(
+                clean_target, hint_px=(found.x, found.y), frame_size=fsize, active_window=self._active_window()
+            )
             still_there = (
                 still is not None
-                and abs(still.x - found.x) <= 28
-                and abs(still.y - found.y) <= 28
+                and abs(still.x - found.x) <= 60
+                and abs(still.y - found.y) <= 60
             )
+            if still_there and still is not None and not double:
+                # 1 bounded safe retry at the fresh verified transient-control center
+                self._ref(still)
+                retry_line = f"click {still.x} {still.y}"
+                retry_res = await self._run_act([retry_line], local_center=False)
+                res["retried_transient"] = True
+                if retry_res.get("timed_out") or retry_res.get("unconfirmed"):
+                    return await self._inspect_timeout_outcome(
+                        retry_res,
+                        pre_frame=pre_frame,
+                        pre_window=pre_window,
+                        found=still,
+                        clean_target=clean_target,
+                        step_summary=f"click-retry({clean_target})",
+                    )
+                if retry_res.get("ok"):
+                    res = await self._push_fresh_state(
+                        res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"click-retry({clean_target})"
+                    )
+                    if hasattr(self.resolver, "invalidate_cache"):
+                        self.resolver.invalidate_cache()
+                    post_frame2 = self.s.ring.newest()
+                    fsize2 = (post_frame2.width, post_frame2.height) if post_frame2 is not None else None
+                    still2 = await self._find_local_once(
+                        clean_target, hint_px=(still.x, still.y), frame_size=fsize2, active_window=self._active_window()
+                    )
+                    still_there = (
+                        still2 is not None
+                        and abs(still2.x - still.x) <= 60
+                        and abs(still2.y - still.y) <= 60
+                    )
             res["target_still_present"] = still_there
             res["verified"] = not still_there
+            res["verification_via"] = "native_ax"
             if still_there:
                 res["note"] = (
-                    f'"{clean_target}" is still visible at the same position after clicking; '
-                    "do not assume the click worked from background video motion."
+                    f'"{clean_target}" is still visible after clicking (and re-checking); '
+                    "do not claim success from background video motion."
                 )
+        elif "verified" not in res:
+            res["verified"] = bool(res.get("ok") and (res.get("window_title_changed") or res.get("screen_changed")))
         return res
 
     async def tool_move_mouse(
@@ -1377,6 +1783,7 @@ class LiveAgent:
     async def tool_type_text(
         self,
         text: str = "",
+        window: str = "",
         target: str = "",
         x: int | float | None = None,
         y: int | float | None = None,
@@ -1387,6 +1794,19 @@ class LiveAgent:
             return {"ok": False, "error": "text must be non-empty"}
         pre_frame = self.s.ring.newest()
         pre_window = self._active_window()
+        clean_window = str(window or "").strip()
+        if clean_window and not tab_title_matches(pre_window, clean_window):
+            f_res = await self._run_act([f"open {quote(f'__win_focus__ {clean_window}')}"], local_center=False)
+            if not f_res.get("ok"):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "error": f"Could not focus destination window {clean_window!r}; did not type.",
+                }
+            pre_window = self._active_window() or clean_window
+            pre_frame = self.s.ring.newest()
+            if pre_window:
+                self.ctx.observe_window(pre_window)
         lines: list[str] = []
         focused_target = ""
         # Mouse-first focus verification: if target or (x, y) is given, visibly move
@@ -1397,6 +1817,22 @@ class LiveAgent:
                 out: dict[str, Any] = {"ok": False, "error": err or "Could not locate input field to focus before typing"}
                 out.update(getattr(self, "_last_resolve_meta", {}))
                 return out
+            # Guard against accidental Windows Taskbar Search hijack when typing into an app!
+            explicit_shell = any(w in (clean_window + " " + (target or "")).lower() for w in ("taskbar", "windows search", "start menu"))
+            if (
+                not explicit_shell
+                and pre_frame is not None
+                and pre_frame.height > 0
+                and found.y >= pre_frame.height * 0.93
+                and (clean_window or (pre_window and not is_windows_shell_window(pre_window)))
+            ):
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "wrong_destination": True,
+                    "active_window": self._active_window(),
+                    "error": "Resolved input target landed in the Windows Taskbar instead of the destination app; paused before typing.",
+                }
             self._ref(found)
             lines.append(f"click {found.x} {found.y}")
             focused_target = target.strip() or f"{found.x},{found.y}"
@@ -1414,6 +1850,13 @@ class LiveAgent:
             if sends_message:
                 # Focus & type the draft first so the user can review it on screen, then confirm before sending!
                 draft_res = await self._run_act(lines, local_center=False)
+                if draft_res.get("timed_out") or draft_res.get("unconfirmed"):
+                    return await self._inspect_timeout_outcome(
+                        draft_res,
+                        pre_frame=pre_frame,
+                        pre_window=pre_window,
+                        step_summary=f"type({text[:24]})",
+                    )
                 if not draft_res.get("ok"):
                     return await self._push_fresh_state(
                         draft_res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"type({text[:24]})"
@@ -1427,18 +1870,42 @@ class LiveAgent:
                         "error": "User cancelled sending message. Draft stays in the box; do not send.",
                     }
                 res = await self._run_act(["press enter"], local_center=False)
+                if res.get("timed_out") or res.get("unconfirmed"):
+                    return await self._inspect_timeout_outcome(
+                        res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"send({text[:24]})"
+                    )
                 return await self._push_fresh_state(
                     res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"send({text[:24]})"
                 )
             lines.append("press enter")
         res = await self._run_act(lines, local_center=False)
+        if res.get("timed_out") or res.get("unconfirmed"):
+            return await self._inspect_timeout_outcome(
+                res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"type({text[:24]})"
+            )
         if res.get("ok") and submit:
             self.last_nav_t = self.s.clock.now()
         if focused_target:
             res["focused_target"] = focused_target
-        return await self._push_fresh_state(
-            res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"type({text[:24]})"
+        out = await self._push_fresh_state(
+            res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"type({text[:24]})", expect_change=submit
         )
+        post_win = self._active_window()
+        if (
+            out.get("ok")
+            and post_win
+            and is_windows_shell_window(post_win)
+            and (clean_window or (pre_window and not is_windows_shell_window(pre_window)))
+        ):
+            out["verified"] = False
+            out["wrong_destination"] = True
+            out["note"] = f"Focus moved into Windows Shell/Search ({post_win}) instead of the intended app; verify destination before continuing."
+        elif out.get("ok") and not out.get("screen_changed") and not out.get("window_title_changed"):
+            out["verified"] = False
+            out["note"] = "Typing finished, but no visible screen or title change was detected — the input field may not have had focus."
+        else:
+            out["verified"] = bool(out.get("ok"))
+        return out
 
     async def tool_press_key(self, key: str = "", sends_message: bool = False) -> dict:
         clean = " ".join(str(key).strip().split())
@@ -1457,9 +1924,11 @@ class LiveAgent:
             res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"press({clean})"
         )
 
-    async def _find_tab_candidates_in_strip(self, target: str) -> list[dict]:
-        """Locate visible browser tabs matching `target` in the top tab strip (y <= 16%)."""
-        if not target or self.resolver is None or getattr(self.resolver, "ax_query", None) is None:
+    async def _find_tab_candidates_in_strip(self, target: str = "") -> list[dict]:
+        """Locate visible browser tabs in the top tab strip (y <= 16%), sorted
+        left-to-right. Preserves distinct tabs that share the same title (e.g.
+        two 'New Tab' tabs) while deduplicating overlapping OCR boxes of one tab."""
+        if self.resolver is None or getattr(self.resolver, "ax_query", None) is None:
             return []
         frame = self.s.ring.newest()
         max_y = max(96, int(frame.height * 0.16)) if frame is not None else 160
@@ -1469,8 +1938,7 @@ class LiveAgent:
             return []
         if not cands:
             return []
-        matches: list[dict] = []
-        seen_titles: set[str] = set()
+        raw_matches: list[dict] = []
         for c in cands:
             if c.get("w", 0) <= 0 or c.get("h", 0) <= 0:
                 continue
@@ -1478,13 +1946,30 @@ class LiveAgent:
             if cy > max_y:
                 continue
             lbl = str(c.get("title") or c.get("label") or "").strip()
-            if not lbl or not tab_title_matches(lbl, target):
+            if not lbl:
                 continue
-            key = lbl.casefold()
-            if key not in seen_titles:
-                seen_titles.add(key)
-                matches.append(c)
-        return matches
+            if target:
+                if not tab_title_matches(lbl, target):
+                    continue
+            else:
+                role = str(c.get("role") or "").lower()
+                if role not in {"tab", "axtab"} and cy > max(56, int((frame.height if frame else 1080) * 0.06)):
+                    continue
+            raw_matches.append(c)
+        raw_matches.sort(key=lambda c: c.get("x", 0))
+        # Deduplicate only spatially overlapping OCR boxes of the SAME tab (within 24px),
+        # keeping distinct side-by-side tabs with identical titles (e.g. 2x "New Tab").
+        deduped: list[dict] = []
+        for c in raw_matches:
+            cx = c.get("x", 0) + c.get("w", 0) * 0.5
+            if deduped:
+                px = deduped[-1].get("x", 0) + deduped[-1].get("w", 0) * 0.5
+                if abs(cx - px) <= 24:
+                    if c.get("w", 0) > deduped[-1].get("w", 0):
+                        deduped[-1] = c
+                    continue
+            deduped.append(c)
+        return deduped
 
     async def tool_manage_window(self, action: str = "minimize", target: str = "") -> dict:
         act = str(action).strip().lower()
@@ -1513,12 +1998,18 @@ class LiveAgent:
         out = await self._push_fresh_state(
             res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"window:{act}({clean_target or 'active'})", expect_change=True
         )
+        post_win = self._active_window()
+        if act == "minimize" and out.get("ok") and pre_window and post_win == pre_window and not out.get("screen_changed"):
+            out["verified"] = False
+            out["note"] = f"Minimize sent, but {pre_window!r} still appears active with no visible change."
+        else:
+            out["verified"] = bool(out.get("ok"))
         self.ctx.record_action(
             f"window:{act}",
             target=clean_target or pre_window,
-            window=self._active_window(),
+            window=post_win,
             ok=bool(out.get("ok")),
-            verified=bool(out.get("ok")),
+            verified=out["verified"],
             at=self.s.clock.now(),
         )
         return out
@@ -1548,9 +2039,57 @@ class LiveAgent:
                 self.ctx.observe_window(pre_window)
 
         # Targeted switch or close: resolve conversational referents ("previous",
-        # "last_opened", or a tab title fragment), verify the right tab is active,
-        # clarify on genuine ambiguity, and refuse to close unrelated/unsaved tabs!
-        if act in {"switch", "close"} and clean_target:
+        # "last_opened", "ye wala"/"this one", ordinals like "first"/"pehla"/"second",
+        # or a tab title fragment), verify the right tab is active, clarify only on
+        # genuine ambiguity, and refuse to close unrelated/unsaved tabs!
+        if act in {"switch", "close"} and clean_target and not is_current_selection_ref(clean_target):
+            ord_idx, rem_target = extract_ordinal(clean_target)
+            if ord_idx is not None:
+                strip_tabs = await self._find_tab_candidates_in_strip(rem_target)
+                if strip_tabs:
+                    pick_i = len(strip_tabs) - 1 if ord_idx == -1 else ord_idx - 1
+                    if 0 <= pick_i < len(strip_tabs):
+                        chosen = strip_tabs[pick_i]
+                        cx = int(chosen["x"] + chosen["w"] / 2)
+                        cy = int(chosen["y"] + chosen["h"] / 2)
+                        chosen_title = str(chosen.get("title") or chosen.get("label") or rem_target or clean_target).strip()
+                        self._ref(Found(cx, cy, chosen_title, "ax", 0.0, 0.95))
+                        sw = await self._run_act([f"click {cx} {cy}"], local_center=False)
+                        if not sw.get("ok"):
+                            return sw
+                        cur_win = self._active_window() or chosen_title
+                        if cur_win:
+                            self.ctx.observe_window(cur_win)
+                        if act == "switch":
+                            self.last_nav_t = self.s.clock.now()
+                            out = await self._push_fresh_state(
+                                {"ok": True, "verified": True, "switched_to": extract_tab_title(cur_win)},
+                                pre_frame=pre_frame,
+                                pre_window=pre_window,
+                                step_summary=f"tab:switch({clean_target})",
+                            )
+                            self.ctx.record_action("tab:switch", target=chosen_title, window=cur_win, ok=True, verified=True, at=self.s.clock.now())
+                            return out
+                        if title_suggests_unsaved(cur_win):
+                            if not await self._confirm_message_send(f'Close tab with unsaved work: "{extract_tab_title(cur_win)}"'):
+                                self.denials += 1
+                                return {
+                                    "ok": False,
+                                    "denied": True,
+                                    "unsaved_protected": True,
+                                    "error": "User cancelled closing tab with unsaved work. Do not retry.",
+                                }
+                        res = await self._run_act(['open "__tab_close__"'], local_center=False)
+                        if res.get("ok"):
+                            self.last_nav_t = self.s.clock.now()
+                            self.ctx.record_closed_tab(cur_win)
+                            res["closed_tab"] = extract_tab_title(cur_win)
+                        out = await self._push_fresh_state(
+                            res, pre_frame=pre_frame, pre_window=cur_win, step_summary=f"tab:close({clean_target})", expect_change=True
+                        )
+                        out["verified"] = bool(out.get("ok") and (out.get("window_title_changed") or out.get("screen_changed")))
+                        self.ctx.record_action("tab:close", target=extract_tab_title(cur_win), window=self._active_window(), ok=bool(out.get("ok")), verified=out["verified"], at=self.s.clock.now())
+                        return out
             resolved_target, unresolved = self.ctx.resolve_tab_referent(clean_target, active_window=pre_window)
             if unresolved or not resolved_target:
                 msg = "Which tab do you mean? Please name it so I don't close the wrong one."
@@ -1689,6 +2228,25 @@ class LiveAgent:
         pre_window = self._active_window()
         if pre_window:
             self.ctx.observe_window(pre_window)
+        # Avoid leaving an extra blank New Tab behind: when opening a URL while the
+        # active browser is already sitting on a blank tab, navigate directly in it!
+        low = clean.lower()
+        cur_tab_low = extract_tab_title(pre_window).casefold() if is_browser_window(pre_window) else ""
+        if (low.startswith("https://") or low.startswith("http://")) and cur_tab_low in {
+            "new tab",
+            "start page",
+            "about:blank",
+            "blank page",
+        }:
+            res = await self._run_act(["press ctrl+l", f"type {quote(clean)}", "press enter"], local_center=False)
+            if res.get("ok"):
+                res["reused_blank_tab"] = True
+                self.last_nav_t = self.s.clock.now()
+            out = await self._push_fresh_state(
+                res, pre_frame=pre_frame, pre_window=pre_window, step_summary=f"navigate({clean[:32]})", expect_change=True
+            )
+            self.ctx.record_action("open", target=clean, window=self._active_window(), ok=bool(out.get("ok")), verified=bool(out.get("ok")), at=self.s.clock.now())
+            return out
         res = await self._run_act([f"open {quote(clean)}"], local_center=False)
         if res.get("ok"):
             self.last_nav_t = self.s.clock.now()
@@ -1993,6 +2551,15 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         await self.s.emit("computer.label.updated", label="Listening", detail=None)
+                        if _is_timeout_error(status):
+                            return {
+                                "ok": False,
+                                "done": done,
+                                "timed_out": True,
+                                "unverified": True,
+                                "do_not_replay": True,
+                                "error": status,
+                            }
                         return {"ok": False, "done": done, "error": status}
                     verb = low_line.split()[0]
                     if self.resolver is not None and hasattr(self.resolver, "invalidate_cache"):
@@ -2020,6 +2587,7 @@ class LiveAgent:
                                 "ok": False, "done": done, "unconfirmed": True,
                                 "error": "Action sent once. Screen result unconfirmed. Stop and do not retry.",
                             }
+                        self._last_verified_frame = view
                     elif verify and fast_chain:
                         # Crisp 25ms OS focus settle before typing/submitting.
                         await asyncio.sleep(0.025)
@@ -2120,6 +2688,15 @@ class LiveAgent:
     def summary(self) -> dict[str, Any]:
         m = self.metrics
         mins = max(1e-6, (self.s.clock.now() - m.started_t) / 60)
+        b_state = getattr(getattr(self.backend, "session", None), "state", None)
+        api_stats = {
+            "connect_ms": getattr(b_state, "connect_ms", 0.0) if b_state is not None else 0.0,
+            "send_p50_ms": _percentile(getattr(b_state, "send_latencies_ms", []), 50) if b_state is not None else None,
+            "send_p95_ms": _percentile(getattr(b_state, "send_latencies_ms", []), 95) if b_state is not None else None,
+            "retries": getattr(b_state, "retry_count", 0) if b_state is not None else 0,
+            "errors": getattr(b_state, "error_count", 0) if b_state is not None else 0,
+            "reconnects": getattr(b_state, "reconnect_count", 0) if b_state is not None else 0,
+        }
         return {
             "provider": self.backend.name,
             "frames_sent": m.frames_sent,
@@ -2127,9 +2704,16 @@ class LiveAgent:
             "crops_sent": m.crops_sent,
             "audio_s": round(m.audio_s, 1),
             "tool_calls": len(m.tool_calls),
+            "latency_ms": {
+                "speech_to_tool_p50": _percentile(m.speech_to_tool_ms, 50),
+                "speech_to_tool_p95": _percentile(m.speech_to_tool_ms, 95),
+                "tool_exec_p50": _percentile(m.tool_exec_ms, 50),
+                "tool_exec_p95": _percentile(m.tool_exec_ms, 95),
+            },
+            "api": api_stats,
             "usage": json.loads(json.dumps(m.usage.__dict__)),
             "cost_usd": round(m.usage.cost(self.backend.model) + mins * PER_MINUTE.get(self.backend.model, 0.0), 5),
-            "resolver": dict(self.resolver.stats),
+            "resolver": dict(self.resolver.stats) if self.resolver is not None else {},
             "decisions": m.decisions,
             "interrupts": m.interrupts,
             "errors": m.errors[-5:],

@@ -136,7 +136,7 @@ pub fn title_suggests_unsaved(title: &str) -> bool {
 /// Generalizes across any app/window: matches executable stem and/or window title
 /// tokens, prefers non-minimized real app windows, and penalizes profile choosers
 /// so Flare reuses an already-open Chrome/Edge/app window instead of a profile picker.
-fn score_window_candidate(query: &str, stem: &str, title: &str, iconic: bool) -> u16 {
+fn score_window_candidate(query: &str, stem: &str, title: &str, iconic: bool, is_foreground: bool) -> u16 {
     let q_norm = normalize(query);
     if q_norm.is_empty() {
         return 0;
@@ -202,6 +202,11 @@ fn score_window_candidate(query: &str, stem: &str, title: &str, iconic: bool) ->
     if !iconic {
         score += 15;
     }
+    // When multiple windows of the same app are open (e.g. 2 browser windows),
+    // strongly prefer the currently foreground window for actions like minimize/focus.
+    if is_foreground {
+        score += 45;
+    }
     // Strongly prefer real app windows over profile pickers / chooser dialogs.
     if is_profile_or_picker_title(title) {
         score = score.saturating_sub(180).max(1);
@@ -214,6 +219,8 @@ fn find_running_window_hwnd(query: &str) -> Option<(isize, String)> {
     if q_norm.is_empty() {
         return None;
     }
+    // SAFETY: plain read of foreground HWND.
+    let fg_raw = unsafe { GetForegroundWindow() }.0 as isize;
     let mut best: Option<(u16, isize, String)> = None;
 
     for w in probe::raw_windows() {
@@ -236,7 +243,7 @@ fn find_running_window_hwnd(query: &str) -> Option<(isize, String)> {
             })
             .unwrap_or_default();
         let title = probe::title(w.hwnd);
-        let score = score_window_candidate(query, &stem, &title, w.iconic);
+        let score = score_window_candidate(query, &stem, &title, w.iconic, w.hwnd == fg_raw);
 
         if score > 0 && best.as_ref().is_none_or(|(s, _, _)| score > *s) {
             let label = if !title.trim().is_empty() { title } else { stem };
@@ -860,6 +867,32 @@ fn check_recent_open(key: &str) -> bool {
     false
 }
 
+fn score_taskbar_label(query: &str, label: &str) -> u8 {
+    let q = normalize(query);
+    let n = normalize(label);
+    if q.len() < 2 || n.is_empty() {
+        return 0;
+    }
+    if n == q {
+        return 3;
+    }
+    // Word-boundary match (e.g. "WhatsApp - 1 running window" starts with "whatsapp")
+    let q_low = query.trim().to_ascii_lowercase();
+    let l_low = label.trim().to_ascii_lowercase();
+    if l_low.starts_with(&q_low)
+        && l_low
+            .as_bytes()
+            .get(q_low.len())
+            .is_none_or(|b| !b.is_ascii_alphanumeric())
+    {
+        return 2;
+    }
+    if n.contains(&q) {
+        return 1;
+    }
+    0
+}
+
 /// Fast (~12ms) lookup of a pinned or running app icon on the Windows Taskbar
 /// (`Shell_TrayWnd`) so Flare's Ghost Cursor visibly glides down and clicks the
 /// Taskbar icon just like Skydive when opening WhatsApp, Chrome, VS Code, etc.
@@ -886,19 +919,24 @@ fn find_taskbar_icon_center(query: &str) -> Option<(f64, f64)> {
 
         let mut stack = vec![root];
         let mut visited = 0usize;
+        let mut best: Option<(u8, (f64, f64))> = None;
         while let Some(el) = stack.pop() {
             visited += 1;
             if visited > 140 {
                 break;
             }
             if let Ok(name) = el.CachedName() {
-                let n = normalize(&name.to_string());
-                if !n.is_empty() && (n == q_norm || n.contains(&q_norm)) {
-                    if let Ok(r) = el.CachedBoundingRectangle() {
-                        let w = r.right - r.left;
-                        let h = r.bottom - r.top;
-                        if w >= 16 && h >= 16 && w <= 260 && h <= 120 {
-                            return Some(((r.left + r.right) as f64 * 0.5, (r.top + r.bottom) as f64 * 0.5));
+                let s = score_taskbar_label(query, &name.to_string());
+                if s > 0
+                    && best.as_ref().is_none_or(|(bs, _)| s > *bs)
+                    && let Ok(r) = el.CachedBoundingRectangle()
+                {
+                    let w = r.right - r.left;
+                    let h = r.bottom - r.top;
+                    if w >= 16 && h >= 16 && w <= 260 && h <= 120 {
+                        best = Some((s, ((r.left + r.right) as f64 * 0.5, (r.top + r.bottom) as f64 * 0.5)));
+                        if s == 3 {
+                            break;
                         }
                     }
                 }
@@ -912,8 +950,8 @@ fn find_taskbar_icon_center(query: &str) -> Option<(f64, f64)> {
                 }
             }
         }
+        best.map(|(_, pt)| pt)
     }
-    None
 }
 
 fn glide_to_taskbar_if_visible(query: &str) {
@@ -1057,17 +1095,22 @@ mod tests {
 
     #[test]
     fn window_scoring_reuses_real_open_window_over_profile_chooser_and_detects_unsaved() {
-        let real_chrome = score_window_candidate("Chrome", "chrome", "Portfolio - Google Chrome", false);
-        let profile_picker = score_window_candidate("Chrome", "chrome", "Who's using Chrome?", false);
+        let real_chrome = score_window_candidate("Chrome", "chrome", "Portfolio - Google Chrome", false, false);
+        let profile_picker = score_window_candidate("Chrome", "chrome", "Who's using Chrome?", false, false);
         assert!(
             real_chrome > profile_picker,
             "real open Chrome window ({real_chrome}) must outrank profile chooser ({profile_picker})"
         );
 
+        let fg_chrome = score_window_candidate("Chrome", "chrome", "Video - Google Chrome", false, true);
+        let bg_chrome = score_window_candidate("Chrome", "chrome", "Docs - Google Chrome", false, false);
+        assert!(fg_chrome > bg_chrome, "foreground Chrome window must outrank background Chrome window");
+
         let portfolio = score_window_candidate(
             "the already open Chrome Portfolio window",
             "chrome",
             "Portfolio Review - Google Chrome",
+            false,
             false,
         );
         let other_chrome = score_window_candidate(
@@ -1075,11 +1118,12 @@ mod tests {
             "chrome",
             "Weather - Google Chrome",
             false,
+            false,
         );
         assert!(portfolio > other_chrome, "title-matched window ({portfolio}) must beat generic window ({other_chrome})");
 
-        let active = score_window_candidate("Code", "Code", "agent.py - Visual Studio Code", false);
-        let minimized = score_window_candidate("Code", "Code", "agent.py - Visual Studio Code", true);
+        let active = score_window_candidate("Code", "Code", "agent.py - Visual Studio Code", false, false);
+        let minimized = score_window_candidate("Code", "Code", "agent.py - Visual Studio Code", true, false);
         assert!(active > minimized);
 
         assert!(title_suggests_unsaved("*Untitled - Notepad"));
@@ -1087,5 +1131,11 @@ mod tests {
         assert!(title_suggests_unsaved("Quarterly Plan (Modified)"));
         assert!(!title_suggests_unsaved("YouTube - Google Chrome"));
         assert!(!title_suggests_unsaved("New Tab - Google Chrome"));
+
+        // Taskbar label scoring prefers exact/word-boundary app matches over unrelated neighbors.
+        assert_eq!(score_taskbar_label("WhatsApp", "WhatsApp"), 3);
+        assert_eq!(score_taskbar_label("WhatsApp", "WhatsApp - 1 running window"), 2);
+        assert_eq!(score_taskbar_label("WhatsApp", "Visual Studio Code"), 0);
+        assert!(score_taskbar_label("WhatsApp", "WhatsApp") > score_taskbar_label("WhatsApp", "My WhatsApp Backup"));
     }
 }

@@ -59,14 +59,28 @@ ROLE_WORDS: dict[str, set[str]] = {
 ORDINALS = {
     "first": 1,
     "1st": 1,
+    "pehla": 1,
+    "pehli": 1,
+    "pehle": 1,
     "second": 2,
     "2nd": 2,
+    "dusra": 2,
+    "doosra": 2,
+    "dusri": 2,
+    "doosri": 2,
     "third": 3,
     "3rd": 3,
+    "teesra": 3,
+    "tisra": 3,
+    "teesri": 3,
+    "tisri": 3,
     "fourth": 4,
     "4th": 4,
+    "chautha": 4,
+    "chauthi": 4,
     "fifth": 5,
     "5th": 5,
+    "panchwa": 5,
     "sixth": 6,
     "6th": 6,
     "seventh": 7,
@@ -74,6 +88,8 @@ ORDINALS = {
     "ninth": 9,
     "tenth": 10,
     "last": -1,
+    "aakhri": -1,
+    "akhri": -1,
 }
 STOP = {
     "the",
@@ -138,13 +154,53 @@ CONTEXT_WORDS = {
     "message",
     "entry",
     "card",
+    "profile",
+    "account",
+    "user",
+    "option",
+    "choice",
+    "result",
+    "ad",
+    "ads",
+    "advert",
+    "advertisement",
+    "commercial",
+    "intro",
+    "recap",
+    "video",
+    "clip",
+    "popup",
+    "banner",
+    "overlay",
+    "dialog",
+    "modal",
+    "notification",
+    "prompt",
+    "toast",
     "main",
-    "whatsapp",
-    "chrome",
-    "edge",
-    "explorer",
     "area",
     "section",
+}
+# Honorifics / secondary modifiers that must NEVER match an unrelated neighbor
+# row on their own when the primary person/item name is missing (e.g. "Rashid Bhai"
+# must never click "Makhdoom: ok bhai").
+SECONDARY_WORDS = {
+    "bhai",
+    "bhi",
+    "ji",
+    "jee",
+    "sahab",
+    "sahib",
+    "sir",
+    "madam",
+    "maam",
+    "mr",
+    "mrs",
+    "ms",
+    "dr",
+    "jan",
+    "jaan",
+    "bro",
 }
 INTERACTIVE = (
     TEXT_ROLES
@@ -183,9 +239,37 @@ class Found:
     ms: float
     score: float = 1.0
     role: str = ""
+    element_id: str = ""
+    raw_title: str = ""
+    rect: tuple[int, int, int, int] | None = None
+    ambiguous: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
+        out: dict[str, Any] = {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
+        if self.element_id:
+            out["element_id"] = self.element_id
+        if self.ambiguous:
+            out["ambiguous"] = list(self.ambiguous)
+        return out
+
+
+def _candidate_id(c: dict) -> str:
+    for k in ("id", "automation_id"):
+        v = c.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    n = c.get("n")
+    if isinstance(n, int):
+        return f"#{n}"
+    return ""
+
+
+def _candidate_raw_title(c: dict) -> str:
+    for k in ("title", "label", "placeholder", "id"):
+        v = c.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
 
 
 def candidate_text(c: dict) -> str:
@@ -227,8 +311,23 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
                     return True
             return False
 
-        hit = sum(1 for w in target_words if _matches(w))
-        s = hit / len(target_words)
+        primary = [w for w in target_words if w not in SECONDARY_WORDS]
+        secondary = [w for w in target_words if w in SECONDARY_WORDS]
+        if primary:
+            prim_hits = sum(1 for w in primary if _matches(w))
+            if prim_hits == 0:
+                # Never match an unrelated row solely on a secondary/honorific word ("bhai", "sir")!
+                return 0.0
+            if len(primary) >= 2 and prim_hits < len(primary):
+                # Multi-word proper names (e.g. "Ali Abbas" vs "Ali Aftab"): partial 1-of-2
+                # hits stay below the 0.5 threshold so an adjacent namesake isn't misclicked.
+                s = (prim_hits / len(primary)) * 0.85
+            else:
+                sec_hits = sum(1 for w in secondary if _matches(w))
+                s = (prim_hits + 0.25 * sec_hits) / (len(primary) + 0.25 * len(secondary))
+        else:
+            hit = sum(1 for w in target_words if _matches(w))
+            s = hit / len(target_words)
     role = c.get("role", "")
     if roles:
         s = s + 0.3 if role in roles else s * 0.5
@@ -242,7 +341,7 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
 
 
 _CHROME_ICON_TARGETS = re.compile(
-    r"\b(?:new\s+tab|close\s+tab|plus|\+|back|forward|reload|refresh|minimize|maximize|close|mic|microphone|voice|attach)\b",
+    r"\b(?:new\s+tab|close\s+tab|plus|\+|back|forward|reload|refresh|minimize|maximize|close|mic|microphone|voice|attach|search)\b",
     re.I,
 )
 
@@ -253,16 +352,51 @@ def _cand_dist(c: dict, hint_px: tuple[int, int]) -> float:
     return ((cx - hint_px[0]) ** 2 + (cy - hint_px[1]) ** 2) ** 0.5
 
 
-def match_ax(
+def _sort_reading_order(items: list[dict]) -> list[dict]:
+    """Sort candidates in robust 2D reading order (row bands then left-to-right).
+    Tolerates small vertical OCR jitter (~8-18px) across horizontally aligned cards
+    so side-by-side items (like browser profile cards or tabs) never swap order."""
+    if len(items) <= 1:
+        return list(items)
+    heights = sorted(max(12, int(c.get("h", 24))) for c in items)
+    med_h = heights[len(heights) // 2]
+    row_tol = max(24, int(med_h * 1.4))
+    by_y = sorted(items, key=lambda c: c.get("y", 0) + c.get("h", 0) * 0.5)
+    rows: list[list[dict]] = []
+    row_y: list[float] = []
+    for c in by_y:
+        cy = c.get("y", 0) + c.get("h", 0) * 0.5
+        if rows and abs(cy - row_y[-1]) <= row_tol:
+            rows[-1].append(c)
+        else:
+            rows.append([c])
+            row_y.append(cy)
+    ordered: list[dict] = []
+    for row in rows:
+        ordered.extend(sorted(row, key=lambda c: c.get("x", 0)))
+    return ordered
+
+
+def _score_pool(
     target: str,
     candidates: list[dict],
     threshold: float = 0.5,
     *,
     hint_px: tuple[int, int] | None = None,
     frame_size: tuple[int, int] | None = None,
-) -> tuple[dict, float] | None:
-    """Best AX/OCR candidate for a description, with ordinals ("second result")
-    and optional visual `hint_px` tie-breaking + false-snap protection."""
+    active_window: str = "",
+) -> tuple[list[tuple[float, dict]], int | None, list[str], float]:
+    """Shared candidate filtering & scoring for `match_ax` and ambiguity checks."""
+    raw_target = (target or "").strip()
+    if raw_target:
+        raw_low = raw_target.casefold()
+        for c in candidates:
+            if c.get("w", 1) <= 0 or c.get("h", 1) <= 0:
+                continue
+            cid = _candidate_id(c)
+            if cid and cid.casefold() == raw_low:
+                return [(1.0, c)], None, [raw_low], 1.0
+
     toks = words(target)
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
@@ -270,28 +404,123 @@ def match_ax(
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
-    core = [t for t in content if t not in CONTEXT_WORDS]
+    # Dynamically treat words from the active app/window name as container context
+    # (never hard-coding app names), falling back to full content if nothing remains.
+    win_words = set(words(active_window)) if active_window else set()
+    core = [t for t in content if t not in CONTEXT_WORDS and t not in win_words]
+    if not core:
+        core = [t for t in content if t not in CONTEXT_WORDS]
     match_words = core if core else content
-    scored = [(score_candidate(match_words, roles, c), c) for c in candidates]
+
+    # Taskbar-strip isolation: when the visual hint is clearly inside an app window
+    # (upper 88% of screen), never let bottom Windows Taskbar items (y >= 93%, e.g.
+    # Windows Taskbar "Search") hijack an in-app target!
+    pool = candidates
+    if hint_px is not None and frame_size and frame_size[1] > 0:
+        if hint_px[1] < frame_size[1] * 0.88:
+            taskbar_y = frame_size[1] * 0.93
+            filtered = [c for c in candidates if (c.get("y", 0) + c.get("h", 0) * 0.5) < taskbar_y]
+            if filtered:
+                pool = filtered
+
+    scored = [(score_candidate(match_words, roles, c), c) for c in pool]
     scored = [(s, c) for s, c in scored if s > 0]
     if not scored:
-        return None
+        return [], ordinal, match_words, 0.0
     best = max(s for s, _ in scored)
     if best < threshold:
+        return [], ordinal, match_words, best
+    return scored, ordinal, match_words, best
+
+
+def ambiguous_ax_matches(
+    target: str,
+    candidates: list[dict],
+    threshold: float = 0.5,
+    *,
+    hint_px: tuple[int, int] | None = None,
+    frame_size: tuple[int, int] | None = None,
+    active_window: str = "",
+) -> list[dict]:
+    """Return 2+ genuinely ambiguous top candidates when a non-ordinal target ties
+    across spatially distinct controls with no decisive layer or hint proximity."""
+    scored, ordinal, _, best = _score_pool(
+        target,
+        candidates,
+        threshold,
+        hint_px=hint_px,
+        frame_size=frame_size,
+        active_window=active_window,
+    )
+    if not scored or ordinal is not None:
+        return []
+    top = [c for s, c in scored if s >= best - 0.03]
+    if len(top) < 2:
+        return []
+    # Foreground layer (menu/popover/dialog) resolves overlap over background controls.
+    layered = [c for c in top if bool(c.get("layer"))]
+    if layered and len(layered) < len(top):
+        top = layered
+    if len(top) < 2:
+        return []
+    # Deduplicate overlapping OCR/AX boxes of the same control (within 48px).
+    distinct: list[dict] = []
+    for c in _sort_reading_order(top):
+        cx = c.get("x", 0) + c.get("w", 0) * 0.5
+        cy = c.get("y", 0) + c.get("h", 0) * 0.5
+        if any(((cx - (d.get("x", 0) + d.get("w", 0) * 0.5)) ** 2 + (cy - (d.get("y", 0) + d.get("h", 0) * 0.5)) ** 2) ** 0.5 <= 48.0 for d in distinct):
+            continue
+        distinct.append(c)
+    if len(distinct) < 2:
+        return []
+    # If the model gave a decisive visual hint close to one candidate, it's not ambiguous.
+    if hint_px is not None:
+        by_dist = sorted(distinct, key=lambda c: _cand_dist(c, hint_px))
+        d0 = _cand_dist(by_dist[0], hint_px)
+        d1 = _cand_dist(by_dist[1], hint_px)
+        if d0 <= 90.0 and d1 - d0 >= 60.0:
+            return []
+        if d1 > 0 and (d0 / d1) <= 0.65:
+            return []
+    return distinct
+
+
+def match_ax(
+    target: str,
+    candidates: list[dict],
+    threshold: float = 0.5,
+    *,
+    hint_px: tuple[int, int] | None = None,
+    frame_size: tuple[int, int] | None = None,
+    active_window: str = "",
+) -> tuple[dict, float] | None:
+    """Best AX/OCR candidate for a description, with exact runtime ID lookup,
+    dynamic active-window context stripping, ordinals ("second result",
+    "pehla tab"), 2D row-jitter tolerance, and visual `hint_px` tie-breaking +
+    cross-screen / taskbar false-snap protection."""
+    scored, ordinal, match_words, best = _score_pool(
+        target,
+        candidates,
+        threshold,
+        hint_px=hint_px,
+        frame_size=frame_size,
+        active_window=active_window,
+    )
+    if not scored:
         return None
     if ordinal is None:
         if hint_px is not None:
-            # Break near-ties (e.g. sidebar contact row vs top chat header, or
-            # tab bar vs page body) by closest Euclidean distance to the model's
-            # visual hint!
             near_best = [(s, c) for s, c in scored if s >= best - 0.12]
             s, c = min(near_best, key=lambda sc: (_cand_dist(sc[1], hint_px), -sc[0]))
-            # False-snap guard: never hijack a chrome/icon target ("New tab" +)
-            # to a random unrelated word far across the screen (e.g. YouTube Home)!
+            # Cross-screen false-snap guard: never hijack a target across the screen
+            # to an unrelated UI element (e.g. top Chrome address bar "Search" ->
+            # bottom Windows Taskbar "Search", or "New tab" -> far-away "New Home").
             if frame_size and frame_size[0] > 0 and frame_size[1] > 0:
                 diag = (frame_size[0] ** 2 + frame_size[1] ** 2) ** 0.5
                 dist = _cand_dist(c, hint_px)
                 if dist > diag * 0.22 and (_CHROME_ICON_TARGETS.search(target) or s < 0.95):
+                    return None
+                if dist > diag * 0.34 and len(match_words) < 2 and len(scored) > 1:
                     return None
             return c, s
         # Equal matches without hint: what sits in an open menu, popover, sheet or dialog
@@ -300,21 +529,24 @@ def match_ax(
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count
-    # in reading order.
+    # in robust 2D reading order (handles side-by-side cards with OCR y-jitter).
     group = [(s, c) for s, c in scored if s >= best - 0.15]
     counts: dict[str, int] = {}
     for _, c in group:
         counts[c.get("role", "")] = counts.get(c.get("role", ""), 0) + 1
     role = max(counts, key=lambda r: (counts[r], r in INTERACTIVE and r != "AXStaticText"))
-    group = sorted(
-        (c for _, c in group if c.get("role", "") == role), key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0))
-    )
-    if not group:
+    ordered = _sort_reading_order([c for _, c in group if c.get("role", "") == role])
+    if not ordered:
         return None
-    i = len(group) - 1 if ordinal == -1 else ordinal - 1
-    if i >= len(group):
+    # When the user gave BOTH an ordinal AND a distinctive proper name (e.g.
+    # "second Chrome profile Ali Abbas") and exactly 1 element matches that name,
+    # return that unique named element rather than failing out-of-range!
+    if len(ordered) == 1 and len(match_words) >= 2 and best >= 0.85:
+        return ordered[0], best
+    i = len(ordered) - 1 if ordinal == -1 else ordinal - 1
+    if i >= len(ordered):
         return None
-    return group[i], best
+    return ordered[i], best
 
 
 def _fast_grounder_frame(frame: Frame, max_width: int = 1280, quality: int = 72) -> Frame:
@@ -574,17 +806,100 @@ class Resolver:
         self._ax_cache_seq: int | None = None
         self._ax_cache_t: float = 0.0
         self._ax_cache_cands: list[dict] | None = None
+        self._prefetch_seq: int | None = None
+        self._prefetch_task: asyncio.Task | None = None
 
     def invalidate_cache(self) -> None:
         self._ax_cache_seq = None
         self._ax_cache_cands = None
+        self.cancel_prefetch()
+
+    def cancel_prefetch(self) -> None:
+        t = self._prefetch_task
+        self._prefetch_task = None
+        self._prefetch_seq = None
+        if t is not None and not t.done():
+            t.cancel()
+
+    def prefetch(self) -> None:
+        """Non-mutating background prefetch of local AX/OCR controls alongside
+        speech processing so tool calls hit the 0 ms warm cache."""
+        if self.ax_query is None:
+            return
+        seq = self.ring.seq if self.ring is not None else 0
+        if seq <= 0:
+            return
+        now_mono = time.perf_counter()
+        if (
+            self._ax_cache_seq == seq
+            and self._ax_cache_cands is not None
+            and (now_mono - self._ax_cache_t) < 2.0
+        ):
+            return
+        if self._prefetch_task is not None and not self._prefetch_task.done() and self._prefetch_seq == seq:
+            return
+        self.cancel_prefetch()
+        self._prefetch_seq = seq
+
+        async def _run(target_seq: int) -> list[dict] | None:
+            try:
+                cands = await self.ax_query()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None
+            if cands is not None and (self.ring is None or self.ring.seq == target_seq):
+                self._ax_cache_seq = target_seq
+                self._ax_cache_t = time.perf_counter()
+                self._ax_cache_cands = cands
+            return cands
+
+        try:
+            self._prefetch_task = asyncio.get_running_loop().create_task(_run(seq))
+        except RuntimeError:
+            self._prefetch_seq = None
+
+    async def _query_cached(self, *, force_fresh: bool = False) -> list[dict] | None:
+        """Return cached/prefetched AX/OCR candidates for the current frame, or query fresh."""
+        if self.ax_query is None:
+            return None
+        seq = self.ring.seq if self.ring is not None else 0
+        now_mono = time.perf_counter()
+        if (
+            not force_fresh
+            and seq > 0
+            and self._ax_cache_seq == seq
+            and self._ax_cache_cands is not None
+            and (now_mono - self._ax_cache_t) < 2.0
+        ):
+            return self._ax_cache_cands
+        if (
+            not force_fresh
+            and seq > 0
+            and self._prefetch_task is not None
+            and not self._prefetch_task.done()
+            and self._prefetch_seq == seq
+        ):
+            try:
+                cands = await self._prefetch_task
+            except asyncio.CancelledError:
+                cands = None
+            if cands is not None:
+                return cands
+        cands = await self.ax_query()
+        if cands is not None and seq > 0:
+            self._ax_cache_seq = seq
+            self._ax_cache_t = time.perf_counter()
+            self._ax_cache_cands = cands
+        return cands
 
     @property
     def last_candidate_count(self) -> int | None:
         """Number of UIA/OCR elements seen in the most recent local lookup, or None."""
         return len(self._ax_cache_cands) if self._ax_cache_cands is not None else None
 
-    def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
+    def _found(self, c: dict, via: str, t0: float, score: float, *, ambiguous: tuple[str, ...] = ()) -> Found:
+        rect = (int(c.get("x", 0)), int(c.get("y", 0)), int(c.get("w", 0)), int(c.get("h", 0)))
         return Found(
             int(c["x"] + c["w"] / 2),
             int(c["y"] + c["h"] / 2),
@@ -593,6 +908,10 @@ class Resolver:
             (time.perf_counter() - t0) * 1000,
             score,
             c.get("role", ""),
+            element_id=_candidate_id(c),
+            raw_title=_candidate_raw_title(c),
+            rect=rect,
+            ambiguous=ambiguous,
         )
 
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:
@@ -661,33 +980,73 @@ class Resolver:
         *,
         hint_px: tuple[int, int] | None = None,
         frame_size: tuple[int, int] | None = None,
+        active_window: str = "",
+        check_ambiguity: bool = False,
+        force_fresh: bool = False,
     ) -> Found | None:
-        """Fast local-only lookup (OS UIA + native WinRT OCR, ~15-80ms, zero cloud calls)."""
+        """Fast local-only lookup (OS UIA + native WinRT OCR, 0 ms if prefetched, zero cloud calls)."""
         if self.ax_query is None:
             return None
         t0 = time.perf_counter()
-        seq = self.ring.seq if self.ring is not None else 0
-        now_mono = time.perf_counter()
-        if (
-            seq > 0
-            and self._ax_cache_seq == seq
-            and self._ax_cache_cands is not None
-            and (now_mono - self._ax_cache_t) < 2.0
-        ):
-            cands = self._ax_cache_cands
-        else:
-            cands = await self.ax_query()
-            if cands is not None and seq > 0:
-                self._ax_cache_seq = seq
-                self._ax_cache_t = time.perf_counter()
-                self._ax_cache_cands = cands
+        cands = await self._query_cached(force_fresh=force_fresh)
         if not cands:
             return None
-        m = match_ax(target, cands, hint_px=hint_px, frame_size=frame_size)
+        ambig_labels: tuple[str, ...] = ()
+        if check_ambiguity:
+            amb = ambiguous_ax_matches(
+                target,
+                cands,
+                hint_px=hint_px,
+                frame_size=frame_size,
+                active_window=active_window,
+            )
+            if len(amb) >= 2:
+                ambig_labels = tuple(
+                    f"{_candidate_raw_title(c) or describe(c)} ({int(c['x'] + c['w'] / 2)},{int(c['y'] + c['h'] / 2)})"
+                    for c in amb[:4]
+                )
+        m = match_ax(target, cands, hint_px=hint_px, frame_size=frame_size, active_window=active_window)
         if m:
             c, s = m
             self.stats["ax"] += 1
-            return self._found(c, "ax", t0, s)
+            return self._found(c, "ax", t0, s, ambiguous=ambig_labels)
+        return None
+
+    async def revalidate(
+        self,
+        found: Found,
+        *,
+        target: str = "",
+        frame_size: tuple[int, int] | None = None,
+        active_window: str = "",
+    ) -> Found | None:
+        """Revalidate a prefetched/resolved AX target against fresh runtime state
+        when the screen frame has advanced, preferring stable `element_id` first."""
+        if self.ax_query is None or found.via != "ax":
+            return found
+        seq = self.ring.seq if self.ring is not None else 0
+        if seq > 0 and self._ax_cache_seq == seq and self._ax_cache_cands is not None:
+            return found
+        t0 = time.perf_counter()
+        cands = await self._query_cached(force_fresh=True)
+        if not cands:
+            return None
+        if found.element_id:
+            for c in cands:
+                if _candidate_id(c) == found.element_id and c.get("w", 0) > 0 and c.get("h", 0) > 0:
+                    return self._found(c, "ax", t0, 1.0)
+        lookup = found.raw_title or target
+        if lookup:
+            m = match_ax(
+                lookup,
+                cands,
+                hint_px=(found.x, found.y),
+                frame_size=frame_size,
+                active_window=active_window,
+            )
+            if m:
+                c, s = m
+                return self._found(c, "ax", t0, s)
         return None
 
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:

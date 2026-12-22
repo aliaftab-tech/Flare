@@ -193,20 +193,69 @@ pub struct Client<T: Transport> {
 fn describe_line(line: &Line) -> Option<String> {
     match line {
         Line::Open { target } => {
-            let t = target.trim().trim_matches('"');
+            let t = target.trim().trim_matches('"').trim();
+            // Internal OS window/tab directives -> clean human-readable labels (never leak `__win_*` / `__tab_*`!).
+            if let Some(rest) = t.strip_prefix("__win_minimize__") {
+                let name = rest.trim();
+                return Some(if name.is_empty() {
+                    "Minimizing window...".into()
+                } else {
+                    format!("Minimizing {}...", name.chars().take(18).collect::<String>())
+                });
+            }
+            if let Some(rest) = t.strip_prefix("__win_maximize__") {
+                let name = rest.trim();
+                return Some(if name.is_empty() {
+                    "Maximizing window...".into()
+                } else {
+                    format!("Maximizing {}...", name.chars().take(18).collect::<String>())
+                });
+            }
+            if let Some(rest) = t.strip_prefix("__win_restore__") {
+                let name = rest.trim();
+                return Some(if name.is_empty() {
+                    "Restoring window...".into()
+                } else {
+                    format!("Restoring {}...", name.chars().take(18).collect::<String>())
+                });
+            }
+            if let Some(rest) = t.strip_prefix("__win_focus__") {
+                let name = rest.trim();
+                return Some(if name.is_empty() {
+                    "Switching window...".into()
+                } else {
+                    format!("Switching to {}...", name.chars().take(18).collect::<String>())
+                });
+            }
+            if let Some(rest) = t.strip_prefix("__win_close__") {
+                let name = rest.trim();
+                return Some(if name.is_empty() {
+                    "Closing window...".into()
+                } else {
+                    format!("Closing {}...", name.chars().take(18).collect::<String>())
+                });
+            }
+            match t {
+                "__tab_new__" => return Some("Opening new tab...".into()),
+                "__tab_close__" => return Some("Closing tab...".into()),
+                "__tab_next__" => return Some("Switching tab...".into()),
+                "__tab_previous__" => return Some("Previous tab...".into()),
+                "__tab_reopen__" => return Some("Reopening tab...".into()),
+                _ => {}
+            }
+            if t.starts_with("__") {
+                return Some("Working...".into());
+            }
             let low = t.to_ascii_lowercase();
-            let friendly = if low.contains("youtube.com") || low == "youtube" || low == "yt" {
-                "YouTube".to_string()
-            } else if low.contains("mail.google.com") || low == "gmail" {
-                "Gmail".to_string()
-            } else if low.contains("google.com") || low == "google" {
-                "Google".to_string()
-            } else if low.contains("chatgpt.com") || low == "chatgpt" {
-                "ChatGPT".to_string()
-            } else if low.contains("github.com") || low == "github" {
-                "GitHub".to_string()
-            } else if low.contains("whatsapp") {
-                "WhatsApp".to_string()
+            let friendly: String = if low.starts_with("http://") || low.starts_with("https://") {
+                t.split("://")
+                    .nth(1)
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("link")
+                    .trim_start_matches("www.")
+                    .chars()
+                    .take(20)
+                    .collect()
             } else {
                 t.chars().take(20).collect()
             };
@@ -224,21 +273,21 @@ fn describe_line(line: &Line) -> Option<String> {
         Line::Double { .. } => Some("Double-clicking...".into()),
         Line::Drag { .. } => Some("Dragging...".into()),
         Line::Move { .. } => Some("Moving cursor...".into()),
-        Line::Scroll { dy, .. } => {
-            if *dy < 0 {
+        Line::Scroll { dx, dy, .. } => {
+            // Freefall protocol scroll convention: dy > 0 scrolls DOWN, dy < 0 scrolls UP.
+            if *dy > 0 {
                 Some("Scrolling down...".into())
-            } else {
+            } else if *dy < 0 {
                 Some("Scrolling up...".into())
-            }
-        }
-        Line::Type { text } | Line::TypeElement { text, .. } => {
-            let short: String = text.trim().chars().take(14).collect();
-            if short.is_empty() {
-                Some("Typing...".into())
+            } else if *dx > 0 {
+                Some("Scrolling right...".into())
+            } else if *dx < 0 {
+                Some("Scrolling left...".into())
             } else {
-                Some(format!("Typing \"{short}\"..."))
+                Some("Scrolling...".into())
             }
         }
+        Line::Type { .. } | Line::TypeElement { .. } => Some("Typing...".into()),
         Line::Press { keys } => {
             let joined = keys.join("+").to_ascii_lowercase();
             match joined.as_str() {
@@ -1093,6 +1142,22 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_status_labels_match_scroll_direction_and_hide_internal_directives() {
+        use crate::lines::parse;
+
+        assert_eq!(describe_line(&parse("scroll 400 300 0 240").unwrap()), Some("Scrolling down...".into()));
+        assert_eq!(describe_line(&parse("scroll 400 300 0 -240").unwrap()), Some("Scrolling up...".into()));
+        assert_eq!(describe_line(&parse("scroll 400 300 120 0").unwrap()), Some("Scrolling right...".into()));
+        assert_eq!(describe_line(&parse("scroll 400 300 -120 0").unwrap()), Some("Scrolling left...".into()));
+        assert_eq!(describe_line(&parse(r#"open "__win_minimize__ Chrome""#).unwrap()), Some("Minimizing Chrome...".into()));
+        assert_eq!(describe_line(&parse(r#"open "__win_focus__ Notepad""#).unwrap()), Some("Switching to Notepad...".into()));
+        assert_eq!(describe_line(&parse(r#"open "__tab_new__""#).unwrap()), Some("Opening new tab...".into()));
+        assert_eq!(describe_line(&parse(r#"open "__tab_close__""#).unwrap()), Some("Closing tab...".into()));
+        // Typed text is never echoed onto the status pill.
+        assert_eq!(describe_line(&parse(r#"type "my secret query""#).unwrap()), Some("Typing...".into()));
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {

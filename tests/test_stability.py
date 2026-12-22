@@ -834,5 +834,604 @@ def test_overlay_answer_boxes_update_dismiss_safety_and_responsiveness():
     asyncio.run(run())
 
 
+def test_contextual_grounding_ordinals_taskbar_destination_and_busy_coalescing():
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from freefall.live.resolve import Resolver, match_ax
+
+    def page_jpeg(tint=(240, 242, 248)):
+        im = Image.new("RGB", (320, 200), tint)
+        ImageDraw.Draw(im).rectangle([20, 20, 290, 175], fill=(45, 95, 180))
+        b = BytesIO()
+        im.save(b, "JPEG", quality=75)
+        return b.getvalue()
+
+    # 1. Taskbar isolation & cross-screen false-snap guard:
+    #    In-app "Search" at top of browser/IDE MUST NEVER snap down to Windows Taskbar "Search"!
+    cands_shell = [
+        {"role": "text", "title": "Inbox", "x": 40, "y": 18, "w": 90, "h": 26},
+        {"role": "text", "title": "Search", "x": 160, "y": 1044, "w": 110, "h": 30},  # bottom taskbar
+    ]
+    assert match_ax("Search", cands_shell, hint_px=(620, 64), frame_size=(1920, 1080)) is None
+
+    # 2. 2D horizontal grid ordinals + OCR jitter + ordinal+name + Urdu/Hinglish ordinals:
+    #    Varied names & layouts beyond any single example!
+    cards = [
+        {"role": "button", "title": "Nadia Khan", "x": 300, "y": 412, "w": 140, "h": 28},
+        {"role": "button", "title": "Nadia Malik", "x": 520, "y": 404, "w": 140, "h": 28},  # 8px higher OCR jitter
+        {"role": "button", "title": "Zain Tariq", "x": 740, "y": 410, "w": 140, "h": 28},
+    ]
+    m_ord_name = match_ax("second profile Nadia Malik", cards, hint_px=(580, 410), frame_size=(1920, 1080))
+    assert m_ord_name and m_ord_name[0]["title"] == "Nadia Malik"
+    m_urdu_2nd = match_ax("dusra Nadia", cards, frame_size=(1920, 1080))
+    assert m_urdu_2nd and m_urdu_2nd[0]["title"] == "Nadia Malik"
+    m_urdu_last = match_ax("aakhri button", cards, frame_size=(1920, 1080))
+    assert m_urdu_last and m_urdu_last[0]["title"] == "Zain Tariq"
+    # Partial multi-word proper name ("Nadia Malik" missing) must NOT misclick namesake "Nadia Khan"!
+    assert match_ax("Nadia Malik", [cards[0], cards[2]], frame_size=(1920, 1080)) is None
+
+    # 3. Secondary/honorific word alone ("bhai", "sir") must NEVER match an unrelated adjacent row!
+    chats = [{"role": "text", "title": "Saeed: ok bhai see you", "x": 80, "y": 280, "w": 240, "h": 30}]
+    assert match_ax("Kamran Bhai", chats, hint_px=(180, 320), frame_size=(1920, 1080)) is None
+    chats.append({"role": "text", "title": "Kamran", "x": 80, "y": 340, "w": 120, "h": 30})
+    m_contact = match_ax("Kamran Bhai", chats, hint_px=(140, 355), frame_size=(1920, 1080))
+    assert m_contact and m_contact[0]["title"] == "Kamran"
+
+    async def run():
+        f1, f2 = page_jpeg((240, 242, 248)), page_jpeg((45, 55, 78))
+
+        # 4. Coarse taskbar click for a named app redirects safely to OS open_app (never clicks adjacent icon!)
+        session, agent = windows_agent()
+        session.state["frontmost_app"] = "Desktop"
+        session.ring.push(Frame(f1, 1920, 1080, 1.0, seq=2, changed=True))
+        async def ax_none():
+            return [{"role": "text", "title": "Desktop", "x": 40, "y": 40, "w": 100, "h": 24}]
+        agent.resolver = Resolver(ax_none, None, session.ring.newest, ring=session.ring)
+        async def ok_open(lines):
+            session.state["frontmost_app"] = "Slack"
+            session.ring.push(Frame(f2, 1920, 1080, session.clock.now() + 0.01, seq=session.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = ok_open
+        r_tb = await agent.tool_click(target="Slack", x=480, y=975)  # bottom taskbar band y >= 93%
+        assert r_tb["ok"] and r_tb.get("redirected_via") == "open_app"
+        session.live_act.assert_awaited_once_with(['open "Slack"'])
+
+        # 5. Destination-aware typing focuses requested app, refuses taskbar hijack, & reports unverified honestly!
+        session2, agent2 = windows_agent()
+        session2.state["frontmost_app"] = "Notepad"
+        session2.ring.push(Frame(f1, 1920, 1080, 1.0, seq=2, changed=True))
+        async def ax_tb_search():
+            return [{"role": "text", "title": "Search", "x": 160, "y": 1044, "w": 110, "h": 30}]
+        agent2.resolver = Resolver(ax_tb_search, None, session2.ring.newest, ring=session2.ring)
+
+        # Case 5a: typing into Edge focuses Edge first and refuses an explicit bottom taskbar point
+        async def focus_edge(lines):
+            if lines == ['open "__win_focus__ Edge"']:
+                session2.state["frontmost_app"] = "New Tab - Microsoft Edge"
+                session2.ring.push(Frame(f2, 1920, 1080, session2.clock.now() + 0.01, seq=session2.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session2.live_act.side_effect = focus_edge
+        r_bad_dest = await agent2.tool_type_text(text="weather lahore", window="Edge", target="Search", x=100, y=975, submit=True)
+        assert not r_bad_dest["ok"] and r_bad_dest.get("wrong_destination") is True
+
+        # Case 5b: typing with NO visible screen/title change reports verified=False honestly!
+        async def silent_no_effect(lines):
+            session2.ring.push(Frame(f2, 1920, 1080, session2.clock.now() + 0.02, seq=session2.ring.seq + 1, changed=False))
+            return [lines[0] + " (ok)"]
+        session2.live_act.side_effect = silent_no_effect
+        r_unver = await agent2.tool_type_text(text="weather lahore", target="Address bar", x=450, y=62, submit=True)
+        assert r_unver["ok"] and r_unver.get("verified") is False and "focus" in r_unver.get("note", "").lower()
+
+        # 6. Duplicate identical tabs ("New Tab" x2): English/Urdu ordinals ("first", "pehla") & "ye wala"
+        session3, agent3 = windows_agent()
+        session3.state["frontmost_app"] = "New Tab - Google Chrome"
+        session3.ring.push(Frame(f1, 1920, 1080, 1.0, seq=2, changed=True))
+        dup_tabs = [
+            {"role": "tab", "title": "New Tab", "x": 40, "y": 10, "w": 160, "h": 30},
+            {"role": "tab", "title": "New Tab", "x": 220, "y": 10, "w": 160, "h": 30},
+        ]
+        async def ax_dup_tabs():
+            return list(dup_tabs)
+        agent3.resolver = Resolver(ax_dup_tabs, None, session3.ring.newest, ring=session3.ring)
+        posted3 = []
+        async def ok_tab(lines):
+            posted3.extend(lines)
+            session3.ring.push(Frame(f2, 1920, 1080, session3.clock.now() + 0.01, seq=session3.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session3.live_act.side_effect = ok_tab
+
+        r_pehla = await agent3.tool_manage_tab(action="close", target="pehla New Tab")
+        assert r_pehla["ok"] and posted3 == ["click 120 25", 'open "__tab_close__"']
+        posted3.clear()
+        r_current = await agent3.tool_manage_tab(action="close", target="ye wala")
+        assert r_current["ok"] and posted3 == ['open "__tab_close__"']
+
+        # 7. Busy / confirmation overlap coalescing:
+        #    (a) Duplicate Ctrl+W while confirmation review is open NEVER pops a second Ctrl+W review!
+        #    (b) Overlapping new-tab while busy NEVER opens two tabs; a fresh new turn after completion DOES!
+        gate = asyncio.Event()
+        fired = []
+        async def slow_confirm_act(lines):
+            fired.append(lines)
+            session3.awaiting_confirm = True
+            await gate.wait()
+            session3.awaiting_confirm = False
+            session3.ring.push(Frame(f1, 1920, 1080, session3.clock.now() + 0.02, seq=session3.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session3.live_act.side_effect = slow_confirm_act
+        agent3.handled_actions.clear()
+        agent3._recent_family_done.clear()
+
+        t1 = asyncio.create_task(agent3._tool(LiveEvent("tool_call", name="press_key", call_id="cw1", args={"key": "ctrl+w"}), "ye wala band karo"))
+        await asyncio.sleep(0.03)
+        await agent3._on_event(LiveEvent("activity", active=True))  # user speaks while confirm dialog is open
+        t2 = asyncio.create_task(agent3._tool(LiveEvent("tool_call", name="press_key", call_id="cw2", args={"key": "ctrl+w"}), "close tab"))
+        await asyncio.sleep(0.03)
+        gate.set()
+        await asyncio.gather(t1, t2)
+        assert len(fired) == 1 and fired[0] == ["press ctrl+w"]
+
+        # Overlapping new-tab calls coalesce to 1; explicit new user turn afterwards succeeds!
+        fired.clear()
+        gate.clear()
+        async def slow_new_tab(lines):
+            fired.append(lines)
+            await gate.wait()
+            session3.ring.push(Frame(f2, 1920, 1080, session3.clock.now() + 0.03, seq=session3.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session3.live_act.side_effect = slow_new_tab
+        n1 = asyncio.create_task(agent3._tool(LiveEvent("tool_call", name="manage_tab", call_id="nt1", args={"action": "new"}), "open new tab"))
+        await asyncio.sleep(0.03)
+        n2 = asyncio.create_task(agent3._tool(LiveEvent("tool_call", name="manage_tab", call_id="nt2", args={"action": "new"}), "open new tab"))
+        await asyncio.sleep(0.03)
+        gate.set()
+        await asyncio.gather(n1, n2)
+        assert len(fired) == 1
+
+        # Fresh user utterance after completion allows an intentional second new tab!
+        await agent3._on_event(LiveEvent("activity", active=True))
+        await agent3._on_event(LiveEvent("transcript_in", text="open another new tab", final=True))
+        gate.set()
+        await agent3._tool(LiveEvent("tool_call", name="manage_tab", call_id="nt3", args={"action": "new"}), "open another new tab")
+        assert len(fired) == 2
+
+        # 8. Raw coordinate click omitting `target`: utterance-aware local OCR lock snaps
+        #    to the named profile card ("Nadia Malik") instead of coarse (483, 453)!
+        session4, agent4 = windows_agent()
+        session4.state["frontmost_app"] = "Who's using Chrome?"
+        session4.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        async def ax_cards():
+            return [
+                {"role": "button", "title": "Nadia Khan", "x": 380, "y": 360, "w": 160, "h": 40},
+                {"role": "button", "title": "Nadia Malik", "x": 660, "y": 360, "w": 160, "h": 40},
+            ]
+        agent4.resolver = Resolver(ax_cards, None, session4.ring.newest, ring=session4.ring)
+        async def ok_card(lines):
+            session4.ring.push(Frame(f2, 1280, 720, session4.clock.now() + 0.01, seq=session4.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session4.live_act.side_effect = ok_card
+        agent4.user_text = "Open the second profile, Nadia Malik"
+        r_raw = await agent4.tool_click(x=483, y=453)  # model omitted `target` & sent drifted raw coords!
+        assert r_raw["ok"] and r_raw["via"] == "ax"
+        session4.live_act.assert_awaited_once_with(["click 740 380"])  # exact center of Nadia Malik!
+
+    asyncio.run(run())
+
+
+def test_transient_controls_blank_tab_reuse_minimize_and_api_resilience():
+    import json
+    from io import BytesIO
+    from unittest.mock import patch
+    import httpx
+    from PIL import Image, ImageDraw
+    from freefall.live.resolve import Resolver, match_ax
+    from freefall.providers import _http
+    from freefall.providers.base import ProviderError
+    from freefall.providers.gemini_live import GeminiLiveSession, LiveSessionConfig
+
+    def frame_jpg(color=(25, 30, 42)):
+        im = Image.new("RGB", (320, 200), color)
+        ImageDraw.Draw(im).rectangle([20, 20, 290, 175], fill=(80, 140, 210))
+        b = BytesIO()
+        im.save(b, "JPEG", quality=75)
+        return b.getvalue()
+
+    # 1. Transient control label matching across varied UI wording ("Skip Ad" / "skip the ad" -> "Skip",
+    #    "Close Popup" -> "Close", "Skip Intro" -> "Skip") even with drifted raw hints!
+    skip_cands = [
+        {"role": "text", "title": "Skip", "x": 800, "y": 465, "w": 70, "h": 34},
+        {"role": "text", "title": "Close", "x": 1020, "y": 140, "w": 60, "h": 28},
+    ]
+    m_skip1 = match_ax("Skip Ad", skip_cands, hint_px=(1210, 560), frame_size=(1280, 720))
+    assert m_skip1 and m_skip1[0]["title"] == "Skip"
+    m_skip2 = match_ax("skip the ad", skip_cands, hint_px=(1210, 560), frame_size=(1280, 720))
+    assert m_skip2 and m_skip2[0]["title"] == "Skip"
+    m_popup = match_ax("Close Popup", skip_cands, hint_px=(1040, 150), frame_size=(1280, 720))
+    assert m_popup and m_popup[0]["title"] == "Close"
+
+    async def run():
+        f1, f2 = frame_jpg((20, 24, 34)), frame_jpg((190, 200, 215))
+
+        # 2. Transient "Skip" control: model omits target & sends drifted (948, 782);
+        #    utterance OCR locks onto real "Skip", first click focuses player (button shifts 12px),
+        #    bounded 1x retry clicks fresh coordinates & verifies Skip disappeared!
+        session, agent = windows_agent()
+        session.state["frontmost_app"] = "Video - Google Chrome"
+        session.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        cur_cands = [{"role": "text", "title": "Skip", "x": 800, "y": 465, "w": 70, "h": 34}]
+        async def ax_skip():
+            return list(cur_cands)
+        agent.resolver = Resolver(ax_skip, None, session.ring.newest, ring=session.ring)
+        click_pts = []
+        async def transient_click(lines):
+            click_pts.append(lines[0])
+            if len(click_pts) == 1:
+                # First click focused video overlay; Skip shifted slightly and stayed visible
+                cur_cands[:] = [{"role": "text", "title": "Skip", "x": 806, "y": 470, "w": 70, "h": 34}]
+            else:
+                # Second bounded click dismissed the ad cleanly!
+                cur_cands[:] = []
+            session.ring.push(Frame(f2 if len(click_pts) == 1 else f1, 1280, 720, session.clock.now() + 0.01 * len(click_pts), seq=session.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = transient_click
+        agent.user_text = "skip the ad"
+        r_skip = await agent.tool_click(x=948, y=782)
+        assert r_skip["ok"] and r_skip.get("retried_transient") is True
+        assert r_skip.get("target_still_present") is False and r_skip.get("verified") is True
+        assert click_pts == ["click 835 482", "click 841 487"]
+
+        # 3. Unverified transient click releases handled_actions so a retry is NOT blocked as duplicate!
+        cur_cands[:] = [{"role": "text", "title": "Skip", "x": 800, "y": 465, "w": 70, "h": 34}]
+        agent.resolver.invalidate_cache()
+        async def stubborn_skip(lines):
+            session.ring.push(Frame(f2, 1280, 720, session.clock.now() + 0.05, seq=session.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = stubborn_skip
+        agent.handled_actions.clear()
+        await agent._tool(LiveEvent("tool_call", name="click", call_id="st1", args={"target": "Skip Ad", "x": 650, "y": 660}), "skip the ad")
+        rep1 = agent._reply.await_args.args[-1]
+        assert rep1.get("verified") is False and rep1.get("target_still_present") is True
+        # Second attempt is NOT suppressed as duplicate because the first was unverified!
+        await agent._tool(LiveEvent("tool_call", name="click", call_id="st2", args={"target": "Skip Ad", "x": 650, "y": 660}), "skip the ad")
+        rep2 = agent._reply.await_args.args[-1]
+        assert not rep2.get("duplicate_suppressed")
+
+        # 4. Opening a URL while already on a blank "New Tab" navigates in-place (no extra blank tab!)
+        session2, agent2 = windows_agent()
+        session2.state["frontmost_app"] = "New Tab - Google Chrome"
+        session2.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        nav_lines = []
+        async def ok_nav(lines):
+            nav_lines.extend(lines)
+            session2.state["frontmost_app"] = "Docs - Google Chrome"
+            session2.ring.push(Frame(f2, 1280, 720, session2.clock.now() + 0.01, seq=session2.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session2.live_act.side_effect = ok_nav
+        r_open_blank = await agent2.tool_open_app("https://docs.python.org")
+        assert r_open_blank["ok"] and r_open_blank.get("reused_blank_tab") is True
+        assert nav_lines == ["press ctrl+l", 'type "https://docs.python.org"', "press enter"]
+
+        # 5. Minimize verification: if active window stayed unchanged with no screen change -> verified=False!
+        session3, agent3 = windows_agent()
+        session3.state["frontmost_app"] = "Video - Google Chrome"
+        session3.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        async def noop_min(lines):
+            session3.ring.push(Frame(f1, 1280, 720, session3.clock.now() + 0.01, seq=session3.ring.seq + 1, changed=False))
+            return [lines[0] + " (ok)"]
+        session3.live_act.side_effect = noop_min
+        r_min = await agent3.tool_manage_window(action="minimize", target="Chrome")
+        assert r_min["ok"] and r_min.get("verified") is False
+
+        # 6. GeminiLiveSession API resilience: bounded connect retry, auth non-retry + key redaction,
+        #    and bounded send timeout on stalled socket!
+        secret_key = "AIzaSyTestSecretKey999999"
+
+        class FakeWs:
+            def __init__(self, stall_send=False):
+                self.stall_send = stall_send
+                self.sent = []
+            async def send(self, raw):
+                if self.stall_send:
+                    await asyncio.sleep(5)
+                self.sent.append(raw)
+            async def recv(self):
+                return json.dumps({"setupComplete": {}})
+
+        class FakeCM:
+            def __init__(self, ws=None, err=None):
+                self.ws, self.err = ws, err
+            async def __aenter__(self):
+                if self.err:
+                    raise self.err
+                return self.ws
+            async def __aexit__(self, *a):
+                return False
+
+        # 6a. Transient connect failure recovers on retry #2
+        attempts = [0]
+        def flaky_connect(*a, **kw):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                return FakeCM(err=OSError("temporary DNS hiccup"))
+            return FakeCM(ws=FakeWs())
+
+        gs = GeminiLiveSession(
+            model="gemini-live-1",
+            api_key=secret_key,
+            config=LiveSessionConfig(connect_timeout_s=1.0, send_timeout_s=0.1, connect_retries=2),
+        )
+        with patch("freefall.providers.gemini_live.connect", side_effect=flaky_connect):
+            await gs.connect()
+        assert attempts[0] == 2 and gs.state.retry_count == 1 and gs.state.error_count == 1
+        await gs.close()
+
+        # 6b. Auth 401 does NOT retry and NEVER leaks API key in error text!
+        auth_attempts = [0]
+        def auth_fail(*a, **kw):
+            auth_attempts[0] += 1
+            return FakeCM(err=ProviderError(f"HTTP 401 invalid API key {secret_key}"))
+
+        gs_auth = GeminiLiveSession(
+            model="gemini-live-1",
+            api_key=secret_key,
+            config=LiveSessionConfig(connect_timeout_s=1.0, connect_retries=2),
+        )
+        with patch("freefall.providers.gemini_live.connect", side_effect=auth_fail):
+            try:
+                await gs_auth.connect()
+                assert False, "expected ProviderError"
+            except ProviderError as exc:
+                assert auth_attempts[0] == 1
+                assert secret_key not in str(exc)
+
+        # 6c. Stalled send hits bounded send_timeout_s instead of hanging!
+        gs_stall = GeminiLiveSession(
+            model="gemini-live-1",
+            api_key=secret_key,
+            config=LiveSessionConfig(send_timeout_s=0.06),
+        )
+        gs_stall._ws = FakeWs(stall_send=True)
+        try:
+            await gs_stall._send_json({"ping": True})
+            assert False, "expected send timeout"
+        except ProviderError as exc:
+            assert "timed out" in str(exc).lower()
+
+        # 7. HTTP SSE pre-stream transient 503 retry recovers cleanly without duplicating events!
+        sse_calls = [0]
+        class FakeResp:
+            def __init__(self, status_code, lines=()):
+                self.status_code = status_code
+                self.headers = {"content-type": "text/event-stream"}
+                self.url = httpx.URL("https://example.test/v1/chat")
+                self._lines = list(lines)
+            async def aread(self):
+                return b'{"error": {"message": "temporarily overloaded", "code": 503}}'
+            async def aiter_lines(self):
+                for ln in self._lines:
+                    yield ln
+
+        class FakeStreamCM:
+            def __init__(self, resp):
+                self.resp = resp
+            async def __aenter__(self):
+                return self.resp
+            async def __aexit__(self, *a):
+                return False
+
+        class FakeHttpClient:
+            def stream(self, *a, **kw):
+                sse_calls[0] += 1
+                if sse_calls[0] == 1:
+                    return FakeStreamCM(FakeResp(503))
+                return FakeStreamCM(FakeResp(200, ['data: {"ok": true}', "", "data: [DONE]"]))
+
+        with patch.object(_http, "client", return_value=FakeHttpClient()):
+            got_objs = [obj async for obj in _http.sse_json("https://example.test/v1/chat", headers={}, payload={}, max_retries=2)]
+        assert sse_calls[0] == 2 and got_objs == [{"ok": True}]
+
+        # 8. LiveAgent.summary() reports per-stage latency telemetry cleanly
+        snap = agent.summary()
+        assert "latency_ms" in snap and "api" in snap and snap["latency_ms"]["tool_exec_p50"] is not None
+
+    asyncio.run(run())
+
+
+def test_randomized_unfamiliar_ui_prefetch_revalidation_ambiguity_and_timeout_safety():
+    import random
+    import time
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from freefall.live.resolve import Resolver, match_ax
+
+    def frame_jpg(color=(24, 28, 38)):
+        im = Image.new("RGB", (320, 200), color)
+        ImageDraw.Draw(im).rectangle([20, 20, 280, 170], fill=(70, 120, 195))
+        b = BytesIO()
+        im.save(b, "JPEG", quality=75)
+        return b.getvalue()
+
+    rng = random.Random(20261223)
+    apps = ["Veltrix Studio", "Kestrel Desk", "Boreal Note", "Solstice Pad", "Cinder Hub"]
+    first_names = ["Zoya", "Hamza", "Nadia", "Tariq", "Sana", "Faisal", "Hina", "Kamran"]
+    last_names = ["Qureshi", "Siddiqui", "Farooq", "Raza", "Hashmi", "Mirza"]
+    verbs = ["Export", "Publish", "Archive", "Compile", "Inspect", "Deploy"]
+
+    # 1. Dynamic active-window context stripping + stable runtime ID exact lookup
+    #    (zero hard-coded app names, randomized names and positions across 6 trials)
+    for trial in range(6):
+        app = rng.choice(apps)
+        btn = rng.choice(verbs)
+        bx, by = rng.randint(150, 900), rng.randint(120, 520)
+        rid = f"ctrl_{btn.lower()}_{trial}_{rng.randint(100, 999)}"
+        cands = [
+            {"id": rid, "role": "button", "title": btn, "x": bx, "y": by, "w": 110, "h": 36},
+            {"id": f"other_{trial}", "role": "button", "title": "Help", "x": 1100, "y": 80, "w": 70, "h": 32},
+        ]
+        rng.shuffle(cands)
+        # Multi-word unfamiliar app name stripped dynamically via active_window
+        m_dyn = match_ax(f"{btn} in {app}", cands, active_window=f"Workspace - {app}")
+        assert m_dyn is not None and m_dyn[0]["id"] == rid
+        # Exact stable runtime identifier lookup wins immediately
+        m_id = match_ax(rid, cands)
+        assert m_id is not None and m_id[0]["id"] == rid and m_id[1] == 1.0
+
+    # 2. Shuffled 2D cards with vertical OCR jitter: "second" / "dusra" always selects visual #2
+    for trial in range(5):
+        names = [f"{rng.choice(first_names)} {rng.choice(last_names)}" for _ in range(3)]
+        cards = [
+            {"id": f"card_{trial}_0", "role": "button", "title": names[0], "x": 160, "y": 366, "w": 180, "h": 140},
+            {"id": f"card_{trial}_1", "role": "button", "title": names[1], "x": 520, "y": 354, "w": 180, "h": 140},
+            {"id": f"card_{trial}_2", "role": "button", "title": names[2], "x": 880, "y": 362, "w": 180, "h": 140},
+        ]
+        rng.shuffle(cards)
+        m_en = match_ax("second button", cards)
+        m_ur = match_ax("dusra button", cards)
+        assert m_en is not None and m_en[0]["id"] == f"card_{trial}_1"
+        assert m_ur is not None and m_ur[0]["id"] == f"card_{trial}_1"
+
+    async def run():
+        f1, f2 = frame_jpg((24, 28, 38)), frame_jpg((205, 212, 224))
+
+        # 3. Speech-onset parallel prefetch warms local AX/OCR cache during speech (0 ms hit!)
+        session, agent = windows_agent()
+        app_name = rng.choice(apps)
+        btn_name = rng.choice(verbs)
+        session.state["frontmost_app"] = f"Project - {app_name}"
+        session.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        ax_calls = [0]
+        cands_live = [{"id": "btn_pref_1", "role": "button", "title": btn_name, "x": 420, "y": 260, "w": 120, "h": 40}]
+
+        async def slow_ax():
+            ax_calls[0] += 1
+            await asyncio.sleep(0.06)
+            return list(cands_live)
+
+        agent.resolver = Resolver(slow_ax, None, session.ring.newest, ring=session.ring)
+        async def ok_click(lines):
+            session.state["frontmost_app"] = f"Updated - {app_name}"
+            session.ring.push(Frame(f2, 1280, 720, session.clock.now() + 0.01, seq=session.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = ok_click
+
+        await agent._on_event(LiveEvent("activity", active=True))
+        await asyncio.sleep(0.085)  # speech processing overlaps with 60ms ax_query prefetch
+        t0 = time.perf_counter()
+        res_pref = await agent.tool_click(target=f"{btn_name} in {app_name}")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert res_pref["ok"] and res_pref.get("verification_via") == "native_window"
+        assert res_pref.get("element_id") == "btn_pref_1"
+        assert ax_calls[0] == 1  # prefetched once; zero redundant post-speech AX IPC!
+        assert elapsed_ms < 55.0, f"expected warm-cache fast path (<55ms), got {elapsed_ms:.1f}ms"
+
+        # 4. Pre-action revalidation via stable element_id:
+        #    (a) shifted position updates cleanly; (b) vanished element pauses safely (0 clicks!)
+        session_rv, agent_rv = windows_agent()
+        session_rv.state["frontmost_app"] = f"Board - {app_name}"
+        session_rv.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        rv_cands = [{"id": "stable_99", "role": "button", "title": "Apply", "x": 300, "y": 240, "w": 100, "h": 36}]
+        async def rv_ax():
+            return list(rv_cands)
+        agent_rv.resolver = Resolver(rv_ax, None, session_rv.ring.newest, ring=session_rv.ring)
+        f_before = await agent_rv.resolver.find_local("Apply")
+        assert f_before is not None and f_before.element_id == "stable_99"
+        # Frame advances and control shifts 80px right -> revalidate follows stable_99!
+        rv_cands[:] = [{"id": "stable_99", "role": "button", "title": "Apply", "x": 380, "y": 240, "w": 100, "h": 36}]
+        session_rv.ring.push(Frame(f2, 1280, 720, 1.2, seq=3, changed=True))
+        f_shifted = await agent_rv.resolver.revalidate(f_before, target="Apply", frame_size=(1280, 720))
+        assert f_shifted is not None and f_shifted.x == 430 and f_shifted.element_id == "stable_99"
+        # Frame advances and control disappears -> revalidate returns None (never clicks stale coords!)
+        rv_cands[:] = []
+        session_rv.ring.push(Frame(f1, 1280, 720, 1.4, seq=4, changed=True))
+        assert await agent_rv.resolver.revalidate(f_shifted, target="Apply", frame_size=(1280, 720)) is None
+
+        # 5. Genuine ambiguity: 2 identical spatially separated buttons with no ordinal/hint -> clarify, 0 clicks!
+        session_amb, agent_amb = windows_agent()
+        session_amb.state["frontmost_app"] = "Dialog"
+        session_amb.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        amb_cands = [
+            {"id": "join_left", "role": "button", "title": "Join", "x": 160, "y": 300, "w": 110, "h": 36},
+            {"id": "join_right", "role": "button", "title": "Join", "x": 860, "y": 300, "w": 110, "h": 36},
+        ]
+        async def amb_ax():
+            return list(amb_cands)
+        agent_amb.resolver = Resolver(amb_ax, None, session_amb.ring.newest, ring=session_amb.ring)
+        r_amb = await agent_amb.tool_click(target="Join")
+        assert r_amb["ok"] is False and r_amb.get("needs_clarification") is True
+        assert session_amb.live_act.await_count == 0
+        # Decisive visual hint near the right button resolves without asking!
+        async def ok_amb(lines):
+            session_amb.ring.push(Frame(f2, 1280, 720, session_amb.clock.now() + 0.01, seq=session_amb.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session_amb.live_act.side_effect = ok_amb
+        r_hint = await agent_amb.tool_click(target="Join", x=715, y=440)
+        assert r_hint["ok"] and r_hint.get("element_id") == "join_right"
+
+        # 6. Fast-path packed taskbar safety: clicking bottom strip (y>=930) for an unfamiliar app
+        #    redirects immediately to open_app (0 ms OCR stall, 0 raw taskbar clicks)!
+        session_tb, agent_tb = windows_agent()
+        session_tb.state["frontmost_app"] = "Desktop"
+        session_tb.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        async def empty_ax():
+            return []
+        agent_tb.resolver = Resolver(empty_ax, None, session_tb.ring.newest, ring=session_tb.ring)
+        opened_lines = []
+        async def ok_open(lines):
+            opened_lines.extend(lines)
+            session_tb.state["frontmost_app"] = "SolsticePad"
+            session_tb.ring.push(Frame(f2, 1280, 720, session_tb.clock.now() + 0.01, seq=session_tb.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session_tb.live_act.side_effect = ok_open
+        t_tb = time.perf_counter()
+        r_tb = await agent_tb.tool_click(target="SolsticePad", x=480, y=970)
+        assert r_tb["ok"] and r_tb.get("redirected_via") == "open_app"
+        assert opened_lines == ['open "SolsticePad"']
+        assert (time.perf_counter() - t_tb) < 0.5  # never stalls for ready_wait_s!
+
+        # 7. Timeout / no-acknowledgement safety:
+        #    (a) Inspects outcome first; when effect ALREADY occurred, recovers honestly without replay!
+        #    (b) When effect did NOT occur, reports ok=False, verified=False, timed_out=True, do_not_replay=True
+        #        and suppresses any immediate model replay of the same click/keystroke!
+        for already_landed in (True, False):
+            session_to, agent_to = windows_agent()
+            session_to.state["frontmost_app"] = f"Checkout - {app_name}"
+            session_to.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+            to_cands = [{"id": "btn_pay", "role": "button", "title": "ConfirmOrder", "x": 450, "y": 320, "w": 150, "h": 40}]
+            sent_clicks = []
+
+            async def to_ax(landed=already_landed, sc=sent_clicks, tc=to_cands):
+                if sc and landed:
+                    return []
+                return list(tc)
+
+            async def timeout_act(lines, landed=already_landed, sc=sent_clicks, sess=session_to):
+                sc.extend(lines)
+                if landed:
+                    sess.state["frontmost_app"] = f"Receipt - {app_name}"
+                return [f"{lines[0]} (error: no acknowledgement)"]
+
+            agent_to.resolver = Resolver(to_ax, None, session_to.ring.newest, ring=session_to.ring)
+            session_to.live_act.side_effect = timeout_act
+            await agent_to._on_event(LiveEvent("transcript_in", text="click ConfirmOrder", final=True))
+            await agent_to._tool(LiveEvent("tool_call", name="click", call_id="to1", args={"target": "ConfirmOrder"}), "click ConfirmOrder")
+            first_rep = agent_to._reply.await_args.args[-1]
+            # Model attempts blind replay right after timeout -> MUST BE SUPPRESSED!
+            await agent_to._tool(LiveEvent("tool_call", name="click", call_id="to2", args={"target": "ConfirmOrder"}), "click ConfirmOrder")
+            replay_rep = agent_to._reply.await_args.args[-1]
+            assert len(sent_clicks) == 1, f"replayed click after timeout! {sent_clicks}"
+            assert replay_rep.get("duplicate_suppressed") is True
+            if already_landed:
+                assert first_rep.get("ok") is True and first_rep.get("verified") is True
+                assert first_rep.get("recovered_from_timeout") is True and first_rep.get("do_not_replay") is True
+            else:
+                assert first_rep.get("ok") is False and first_rep.get("verified") is False
+                assert first_rep.get("timed_out") is True and first_rep.get("do_not_replay") is True
+
+    asyncio.run(run())
+
+
+
+
+
 
 

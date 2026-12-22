@@ -46,12 +46,61 @@ _PREVIOUS_REF = {
 _CURRENT_REF = {
     "current",
     "this",
+    "this one",
     "this tab",
     "current tab",
     "active",
     "active tab",
+    "selected",
+    "selected tab",
     "the current tab",
+    "ye",
+    "yeh",
+    "ye wala",
+    "yeh wala",
+    "ye tab",
+    "yeh tab",
+    "is tab",
+    "isko",
+    "ise",
+    "abhi wala",
 }
+_ORDINAL_WORDS: dict[str, int] = {
+    "first": 1,
+    "1st": 1,
+    "1": 1,
+    "pehla": 1,
+    "pehli": 1,
+    "pehle": 1,
+    "second": 2,
+    "2nd": 2,
+    "2": 2,
+    "dusra": 2,
+    "doosra": 2,
+    "dusri": 2,
+    "doosri": 2,
+    "third": 3,
+    "3rd": 3,
+    "3": 3,
+    "teesra": 3,
+    "tisra": 3,
+    "teesri": 3,
+    "tisri": 3,
+    "fourth": 4,
+    "4th": 4,
+    "4": 4,
+    "chautha": 4,
+    "fifth": 5,
+    "5th": 5,
+    "5": 5,
+    "last": -1,
+    "aakhri": -1,
+    "akhri": -1,
+}
+_SHELL_WINDOW_RE = re.compile(
+    r"\b(?:searchhost|searchapp|shellexperiencehost|startmenuexperiencehost|windows\s+search|taskbar|start\s+menu)\b",
+    re.I,
+)
 _LAST_OPENED_REF = {
     "last_opened",
     "last opened",
@@ -97,6 +146,35 @@ def title_suggests_unsaved(title: str) -> bool:
 def is_profile_picker_title(title: str) -> bool:
     """True when a window title looks like a browser profile chooser dialog."""
     return bool(_PROFILE_PICKER_RE.search((title or "").strip()))
+
+
+def is_windows_shell_window(title: str) -> bool:
+    """True when the foreground window is Windows Taskbar/Start/Search shell rather than an app."""
+    return bool(_SHELL_WINDOW_RE.search((title or "").strip()))
+
+
+def is_current_selection_ref(text: str) -> bool:
+    """True when a referent means the currently selected/active item ('this one', 'ye wala', 'current')."""
+    s = " ".join((text or "").strip().casefold().split()).rstrip(".!?")
+    return s in _CURRENT_REF
+
+
+def extract_ordinal(text: str) -> tuple[int | None, str]:
+    """Extract a generalized 1-based ordinal (or -1 for 'last') from English or
+    Roman Urdu/Hinglish text, returning `(ordinal, remaining_query)`."""
+    tokens = re.findall(r"[a-z0-9]+", (text or "").casefold())
+    if not tokens:
+        return None, ""
+    ord_val: int | None = None
+    rest: list[str] = []
+    for tok in tokens:
+        if ord_val is None and tok in _ORDINAL_WORDS:
+            ord_val = _ORDINAL_WORDS[tok]
+            continue
+        if tok in {"the", "tab", "tabs", "wala", "wali", "wale", "one", "number", "no"}:
+            continue
+        rest.append(tok)
+    return ord_val, " ".join(rest)
 
 
 def is_followup_correction(utterance: str) -> bool:

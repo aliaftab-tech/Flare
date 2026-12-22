@@ -86,6 +86,9 @@ class LiveSessionConfig:
     proactive_video: bool = False
     max_reconnects: int = 3
     recv_timeout_s: float = DEFAULT_RECV_TIMEOUT_S
+    connect_timeout_s: float = 12.0
+    send_timeout_s: float = 10.0
+    connect_retries: int = 2
 
     def clamped_min_frame_interval(self) -> float:
         fps = min(max(self.max_fps, 0.05), MAX_VIDEO_FPS)
@@ -193,6 +196,10 @@ class LiveSessionState:
     frames_dropped_rate_limit: int = 0
     audio_bytes_sent: int = 0
     cancelled_tool_ids: list[str] = field(default_factory=list)
+    connect_ms: float = 0.0
+    send_latencies_ms: list[float] = field(default_factory=list)
+    retry_count: int = 0
+    error_count: int = 0
 
     def valid_handle(self, now: float | None = None) -> str | None:
         if not self.resumption_handle or self.resumption_handle_at is None:
@@ -253,35 +260,69 @@ class GeminiLiveSession:
         await self.close()
 
     async def connect(self, timing: StreamTiming | None = None) -> None:
-        """Open the WebSocket, send `setup`, and wait for `setupComplete`."""
+        """Open the WebSocket, send `setup`, and wait for `setupComplete` with
+        bounded timeouts and safe exponential backoff on transient connect errors."""
         self._closed = False
         url = build_ws_url(self.base_url)
         ssl_ctx = ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss://") else None
-        self._ws_cm = connect(
-            url,
-            ssl=ssl_ctx,
-            additional_headers={"x-goog-api-key": self._key},
-            proxy=ws_proxy(url),
-        )
-        self._ws = await self._ws_cm.__aenter__()
-        try:
-            if timing is not None:
-                timing.mark_headers()
+        max_attempts = 1 + max(0, int(self.config.connect_retries))
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            if self._closed:
+                raise ProviderError("Gemini Live session closed before connect")
+            t0 = self._clock()
+            try:
+                self._ws_cm = connect(
+                    url,
+                    ssl=ssl_ctx,
+                    additional_headers={"x-goog-api-key": self._key},
+                    proxy=ws_proxy(url),
+                    open_timeout=self.config.connect_timeout_s,
+                    close_timeout=4.0,
+                    ping_interval=20.0,
+                    ping_timeout=15.0,
+                )
+                async with asyncio.timeout(self.config.connect_timeout_s):
+                    self._ws = await self._ws_cm.__aenter__()
+                if timing is not None:
+                    timing.mark_headers()
 
-            setup_msg = build_setup_message(
-                self.model,
-                self.config,
-                system_instruction=self.system_instruction,
-                tools=self.tools,
-                max_tokens=self.max_tokens,
-                resumption_handle=self.state.valid_handle(self._clock()),
-            )
-            await self._send_json(setup_msg)
-            await self._await_setup_complete()
-        except BaseException:
-            # A socket that never finished setup is closed, not left in self._ws.
-            await self.close()
-            raise
+                setup_msg = build_setup_message(
+                    self.model,
+                    self.config,
+                    system_instruction=self.system_instruction,
+                    tools=self.tools,
+                    max_tokens=self.max_tokens,
+                    resumption_handle=self.state.valid_handle(self._clock()),
+                )
+                await self._send_json(setup_msg)
+                await self._await_setup_complete()
+                self.state.connect_ms = round((self._clock() - t0) * 1000.0, 2)
+                return
+            except asyncio.CancelledError:
+                await self.close()
+                raise
+            except Exception as exc:
+                self.state.error_count += 1
+                last_exc = exc
+                await self.close()
+                self._closed = False  # allow bounded retry unless caller explicitly closed
+                msg_low = str(exc).lower()
+                # Never retry explicit auth/permission/bad-request errors.
+                non_retryable = any(
+                    tok in msg_low
+                    for tok in ("401", "403", "api key", "invalid_argument", "permission_denied", "unauthenticated")
+                )
+                if non_retryable or attempt + 1 >= max_attempts:
+                    self._closed = True
+                    clean = redact(str(exc), (self._key,))[:220]
+                    if isinstance(exc, ProviderError):
+                        raise ProviderError(clean, status=exc.status, retry_after=exc.retry_after) from exc
+                    raise ProviderError(f"Gemini Live connect failed: {clean}") from exc
+                self.state.retry_count += 1
+                await asyncio.sleep(min(2.0, 0.25 * (2**attempt)))
+        if last_exc is not None:
+            raise ProviderError(f"Gemini Live connect failed: {redact(str(last_exc), (self._key,))[:220]}") from last_exc
 
     def _ws_closed_error(self, exc: ConnectionClosed) -> ProviderError:
         close = exc.rcvd or exc.sent
@@ -347,9 +388,23 @@ class GeminiLiveSession:
                     break
         if self._ws is None:
             raise ProviderError("Gemini Live WebSocket is not connected")
-        async with self._send_lock:
-            await self._ws.send(json.dumps(payload))
-        self.last_send_at = self._clock()
+        raw = json.dumps(payload)
+        t0 = self._clock()
+        try:
+            async with self._send_lock:
+                async with asyncio.timeout(self.config.send_timeout_s):
+                    await self._ws.send(raw)
+        except TimeoutError as exc:
+            self.state.error_count += 1
+            raise ProviderError("Gemini Live WebSocket send timed out") from exc
+        except ConnectionClosed as exc:
+            self.state.error_count += 1
+            raise self._ws_closed_error(exc) from exc
+        now = self._clock()
+        self.last_send_at = now
+        self.state.send_latencies_ms.append(round((now - t0) * 1000.0, 2))
+        if len(self.state.send_latencies_ms) > 64:
+            self.state.send_latencies_ms = self.state.send_latencies_ms[-64:]
 
     async def send_tool_response(self, responses: Sequence[Mapping[str, Any]]) -> None:
         """Answer `toolCall.functionCalls` (each: id, name, response)."""
@@ -380,7 +435,8 @@ class GeminiLiveSession:
             return msg
 
     async def _rotate(self) -> bool:
-        """Open a new socket with the resumption handle (no reconnect budget)."""
+        """Open a new socket with the resumption handle using bounded exponential
+        backoff so brief intermittent network drops recover gracefully."""
         cm = self._ws_cm
         self._ws_cm = None
         self._ws = None
@@ -391,11 +447,17 @@ class GeminiLiveSession:
                 pass
         self.state.reconnect_count += 1
         self.state.go_away_received = False
-        try:
-            await self.connect()
-        except Exception:
-            return False
-        return True
+        for attempt in range(3):
+            if self._closed:
+                return False
+            try:
+                await self.connect()
+                return True
+            except Exception:
+                self.state.retry_count += 1
+                if attempt + 1 < 3:
+                    await asyncio.sleep(0.25 * (2**attempt))
+        return False
 
     async def send_audio(self, pcm_chunk: bytes, *, sample_rate: int | None = None) -> None:
         """Send one raw 16-bit little-endian mono PCM audio chunk."""
