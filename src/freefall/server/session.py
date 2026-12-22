@@ -21,7 +21,7 @@ from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.utterance import clean_transcript, heard_speech, is_ambiguous_skip, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REFUSED_STUCK
 from ..brain.prompt import BACKGROUND_HINT
@@ -1147,6 +1147,26 @@ class Session:
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         if user and key is None and await self.voice_control(text):
             return None
+        if user and key is None and is_ambiguous_skip(text):
+            from ..live.agent import SKIP_CLARIFY_TEXT
+            from ..live.resolve import match_ax
+
+            has_skip_btn = False
+            if hasattr(self, "ax_query"):
+                try:
+                    cands = await asyncio.wait_for(self.ax_query(), timeout=0.45)
+                except Exception:
+                    cands = None
+                if cands:
+                    for lbl in ("Skip Ad", "Skip Ads", "Skip"):
+                        m = match_ax(lbl, cands)
+                        if m and "skip" in str(m[0].get("title") or m[0].get("label") or "").lower():
+                            has_skip_btn = True
+                            break
+            if not has_skip_btn:
+                await self.emit("say", text=SKIP_CLARIFY_TEXT)
+                await self.label("Listening")
+                return None
         self.idle()
         if not text.strip():
             raise ValueError("empty task")

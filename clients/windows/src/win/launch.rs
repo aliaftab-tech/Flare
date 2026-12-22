@@ -105,13 +105,116 @@ fn is_own_flare_process(pid: u32) -> bool {
     })
 }
 
+fn is_profile_or_picker_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    low.contains("who's using")
+        || low.contains("whos using")
+        || low.contains("choose a profile")
+        || low.contains("select a profile")
+        || low.contains("select profile")
+        || low.contains("pick a profile")
+        || low.contains("profile picker")
+        || low.contains("add profile")
+}
+
+pub fn title_suggests_unsaved(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('*') || trimmed.starts_with('•') || trimmed.starts_with('●') {
+        return true;
+    }
+    if trimmed.ends_with(" *") || trimmed.ends_with(" •") || trimmed.ends_with(" ●") {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.contains("unsaved") || low.contains("(modified)") || low.contains("[modified]")
+}
+
+/// Score a running window candidate for a natural-language window/app query.
+/// Generalizes across any app/window: matches executable stem and/or window title
+/// tokens, prefers non-minimized real app windows, and penalizes profile choosers
+/// so Flare reuses an already-open Chrome/Edge/app window instead of a profile picker.
+fn score_window_candidate(query: &str, stem: &str, title: &str, iconic: bool) -> u16 {
+    let q_norm = normalize(query);
+    if q_norm.is_empty() {
+        return 0;
+    }
+    let q_low = query.trim().to_ascii_lowercase();
+    let stem_norm = normalize(stem);
+    let title_low = title.to_ascii_lowercase();
+    let title_norm = normalize(title);
+
+    let mut score: u16 = 0;
+    if !stem_norm.is_empty() && stem_norm == q_norm {
+        score = score.max(300);
+    } else if !title_norm.is_empty() && title_norm == q_norm {
+        score = score.max(300);
+    } else if !stem_norm.is_empty() && (stem_norm.contains(&q_norm) || q_norm.contains(&stem_norm)) {
+        score = score.max(220);
+    } else if !title_low.is_empty() && title_low.contains(&q_low) {
+        score = score.max(180);
+    }
+
+    // Multi-word matching across stem + title (e.g. "Chrome Portfolio", "already open Chrome")
+    let tokens: Vec<String> = q_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| {
+            w.len() >= 2
+                && !matches!(
+                    *w,
+                    "the" | "open" | "already" | "window" | "app" | "tab" | "existing" | "current" | "active"
+                )
+        })
+        .map(str::to_string)
+        .collect();
+    if !tokens.is_empty() {
+        let mut hits = 0u16;
+        let mut title_hits = 0u16;
+        for tok in &tokens {
+            let in_stem = !stem_norm.is_empty() && stem_norm.contains(tok.as_str());
+            let in_title = !title_low.is_empty() && title_low.contains(tok.as_str());
+            if in_stem || in_title {
+                hits += 1;
+                if in_title {
+                    title_hits += 1;
+                }
+            }
+        }
+        if hits > 0 {
+            let ratio = (hits * 100) / (tokens.len() as u16);
+            let multi = 120 + ratio + title_hits * 35;
+            if hits == tokens.len() as u16 {
+                score = score.max(multi + 80);
+            } else if score > 0 {
+                score += title_hits * 30;
+            }
+        }
+    }
+
+    if score == 0 {
+        return 0;
+    }
+    if !title.trim().is_empty() {
+        score += 20;
+    }
+    if !iconic {
+        score += 15;
+    }
+    // Strongly prefer real app windows over profile pickers / chooser dialogs.
+    if is_profile_or_picker_title(title) {
+        score = score.saturating_sub(180).max(1);
+    }
+    score
+}
+
 fn find_running_window_hwnd(query: &str) -> Option<(isize, String)> {
     let q_norm = normalize(query);
     if q_norm.is_empty() {
         return None;
     }
-    let q_low = query.trim().to_ascii_lowercase();
-    let mut best: Option<(u8, isize, String)> = None;
+    let mut best: Option<(u16, isize, String)> = None;
 
     for w in probe::raw_windows() {
         if !w.visible || w.cloaked || w.tool || winlist::is_shell_window(&w.class) {
@@ -133,28 +236,11 @@ fn find_running_window_hwnd(query: &str) -> Option<(isize, String)> {
             })
             .unwrap_or_default();
         let title = probe::title(w.hwnd);
-        let stem_norm = normalize(&stem);
-        let title_low = title.to_ascii_lowercase();
-        let title_norm = normalize(&title);
-
-        let score = if stem_norm == q_norm && !stem_norm.is_empty() {
-            3
-        } else if title_norm == q_norm && !title_norm.is_empty() {
-            3
-        } else if !stem_norm.is_empty() && (stem_norm.contains(&q_norm) || q_norm.contains(&stem_norm)) {
-            2
-        } else if !title_low.is_empty() && title_low.contains(&q_low) {
-            1
-        } else {
-            0
-        };
+        let score = score_window_candidate(query, &stem, &title, w.iconic);
 
         if score > 0 && best.as_ref().is_none_or(|(s, _, _)| score > *s) {
-            let label = if !stem.is_empty() { stem } else { title };
+            let label = if !title.trim().is_empty() { title } else { stem };
             best = Some((score, w.hwnd, label));
-            if score == 3 {
-                break;
-            }
         }
     }
 
@@ -312,6 +398,24 @@ fn apply_window_action(action: &str, target: Option<&str>) -> Result<String, Str
 
     let hwnd = probe::hwnd(raw_hwnd);
     match action {
+        "focus" => {
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+            }
+            bring_hwnd_foreground(hwnd);
+            let focused = poll_until(Duration::from_millis(320), || unsafe {
+                GetForegroundWindow() == hwnd
+            });
+            if !focused {
+                return Err(format!("window: could not focus \"{label}\""));
+            }
+            let live_title = probe::title(raw_hwnd);
+            let shown = if live_title.trim().is_empty() { label } else { live_title };
+            Ok(format!("focused: {shown}"))
+        }
         "minimize" => {
             // SAFETY: validated non-shell, non-Flare HWND.
             unsafe {
@@ -506,7 +610,9 @@ fn apply_tab_action(action: &str) -> Result<String, String> {
 }
 
 fn parse_window_directive(raw: &str) -> Option<(&str, Option<&str>)> {
-    let (action, rest) = if let Some(r) = raw.strip_prefix("__win_minimize__") {
+    let (action, rest) = if let Some(r) = raw.strip_prefix("__win_focus__") {
+        ("focus", r)
+    } else if let Some(r) = raw.strip_prefix("__win_minimize__") {
         ("minimize", r)
     } else if let Some(r) = raw.strip_prefix("__win_maximize__") {
         ("maximize", r)
@@ -854,14 +960,13 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
         return Ok(focused);
     }
 
-    if check_recent_open(&dkey) {
-        return Ok(name.to_string());
-    }
-
     // 1. Safe URLs (`https://`, `http://`, `mailto:`) via native ShellExecuteW
-    //    (unlike `explorer.exe`, ShellExecuteW handles `?q=...&...` query strings cleanly!).
+    //    (deduplicated for 5s so repeated model tool calls never spawn duplicate tabs).
     let low = name.to_ascii_lowercase();
     if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") {
+        if check_recent_open(&dkey) {
+            return Ok(name.to_string());
+        }
         shell_open(name)?;
         return Ok(name.to_string());
     }
@@ -872,25 +977,41 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
     {
         let p = PathBuf::from(home).join(rest);
         if p.exists() {
+            if check_recent_open(&dkey) {
+                return Ok(name.to_string());
+            }
             spawn_explorer(&p.to_string_lossy())?;
             return Ok(name.to_string());
         }
     } else if Path::new(name).exists() {
+        if check_recent_open(&dkey) {
+            return Ok(name.to_string());
+        }
         spawn_explorer(name)?;
         return Ok(name.to_string());
     }
 
     let key = normalize(name);
     if let Some(folder) = known_folder(&key) {
+        if check_recent_open(&dkey) {
+            return Ok(name.to_string());
+        }
         spawn_explorer(&folder.to_string_lossy())?;
         return Ok(name.to_string());
     }
 
-    // 3. Instant bring-to-front if the app already has a window open (~10 ms!),
-    //    with visible Skydive-style Taskbar cursor glide when the icon is on the Taskbar.
-    glide_to_taskbar_if_visible(name);
-    if let Some(focused) = focus_running_window(name) {
-        return Ok(focused);
+    // 3. Instant bring-to-front if the app already has a real window open (~10 ms!),
+    //    reusing the open window instead of spawning a new instance/profile chooser
+    //    (never blocked by spawn dedup so follow-up corrections refocus immediately).
+    if let Some(focused) = {
+        glide_to_taskbar_if_visible(name);
+        focus_running_window(name)
+    } {
+        return Ok(format!("focused: {focused}"));
+    }
+
+    if check_recent_open(&dkey) {
+        return Ok(name.to_string());
     }
 
     // 4. Fast well-known Windows desktop & Store app aliases (~40 ms!).
@@ -914,6 +1035,7 @@ mod tests {
 
     #[test]
     fn parses_generic_window_directives() {
+        assert_eq!(parse_window_directive("__win_focus__ Chrome"), Some(("focus", Some("Chrome"))));
         assert_eq!(parse_window_directive("__win_minimize__"), Some(("minimize", None)));
         assert_eq!(
             parse_window_directive("__win_minimize__ WhatsApp"),
@@ -931,5 +1053,39 @@ mod tests {
         assert_eq!(parse_tab_directive("__tab_previous__"), Some("previous"));
         assert_eq!(parse_tab_directive("__tab_reopen__"), Some("reopen"));
         assert_eq!(parse_tab_directive("__tab_bad__"), None);
+    }
+
+    #[test]
+    fn window_scoring_reuses_real_open_window_over_profile_chooser_and_detects_unsaved() {
+        let real_chrome = score_window_candidate("Chrome", "chrome", "Portfolio - Google Chrome", false);
+        let profile_picker = score_window_candidate("Chrome", "chrome", "Who's using Chrome?", false);
+        assert!(
+            real_chrome > profile_picker,
+            "real open Chrome window ({real_chrome}) must outrank profile chooser ({profile_picker})"
+        );
+
+        let portfolio = score_window_candidate(
+            "the already open Chrome Portfolio window",
+            "chrome",
+            "Portfolio Review - Google Chrome",
+            false,
+        );
+        let other_chrome = score_window_candidate(
+            "the already open Chrome Portfolio window",
+            "chrome",
+            "Weather - Google Chrome",
+            false,
+        );
+        assert!(portfolio > other_chrome, "title-matched window ({portfolio}) must beat generic window ({other_chrome})");
+
+        let active = score_window_candidate("Code", "Code", "agent.py - Visual Studio Code", false);
+        let minimized = score_window_candidate("Code", "Code", "agent.py - Visual Studio Code", true);
+        assert!(active > minimized);
+
+        assert!(title_suggests_unsaved("*Untitled - Notepad"));
+        assert!(title_suggests_unsaved("● notes.md - Visual Studio Code"));
+        assert!(title_suggests_unsaved("Quarterly Plan (Modified)"));
+        assert!(!title_suggests_unsaved("YouTube - Google Chrome"));
+        assert!(!title_suggests_unsaved("New Tab - Google Chrome"));
     }
 }

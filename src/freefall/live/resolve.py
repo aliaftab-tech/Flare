@@ -579,6 +579,11 @@ class Resolver:
         self._ax_cache_seq = None
         self._ax_cache_cands = None
 
+    @property
+    def last_candidate_count(self) -> int | None:
+        """Number of UIA/OCR elements seen in the most recent local lookup, or None."""
+        return len(self._ax_cache_cands) if self._ax_cache_cands is not None else None
+
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
         return Found(
             int(c["x"] + c["w"] / 2),

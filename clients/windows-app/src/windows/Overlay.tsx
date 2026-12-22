@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { MASCOT_HOTSPOT_X, MASCOT_HOTSPOT_Y, MascotSvg, type MascotExpression } from "../components/DropBuddy";
+import { placeNoteBoxes, reduceNoteBoxes, type NoteBoxInput } from "../lib/overlayLayout";
 import { api, type BuddyState, type InkDrawDto } from "../lib/tauri";
 
 interface DrawItem {
@@ -35,6 +36,8 @@ const TIP_OFFSET_Y = CURSOR_SIZE * MASCOT_HOTSPOT_Y;
  */
 export function Overlay() {
   const [items, setItems] = useState<DrawItem[]>([]);
+  const [notes, setNotes] = useState<NoteBoxInput[]>([]);
+  const [viewport, setViewport] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }));
   const [ripples, setRipples] = useState<Ripple[]>([]);
   const [sayBubble, setSayBubble] = useState<SayBubble | null>(null);
   const [cursorVisible, setCursorVisible] = useState(false);
@@ -55,13 +58,56 @@ export function Overlay() {
     let nextId = 1;
     let rippleId = 1;
     const timers: number[] = [];
+    const noteTimers = new Map<string, number>();
     let idleTimer: number | undefined;
+
+    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener("resize", onResize);
 
     const unSnap = api.onSnapshot((snap) => {
       setBuddyState((snap.buddy_state as BuddyState) || "idle");
     });
 
     const unDraw = api.onInkDraw((draw) => {
+      const p = draw.params || {};
+      // Structured on-screen answer boxes (`show_note`) routed cleanly through the existing overlay.
+      if (draw.shape === "text" && p.kind === "note") {
+        const op = String(p.op || "show");
+        const noteId = String(p.id || `note_${nextId++}`);
+        const prevTimer = noteTimers.get(noteId);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+          noteTimers.delete(noteId);
+        }
+        if (op === "dismiss") {
+          setNotes((prev) => reduceNoteBoxes(prev, { op: "dismiss", id: noteId }));
+          return;
+        }
+        const scale = typeof p.scale === "number" && p.scale > 0 ? p.scale : window.devicePixelRatio || 1;
+        const note: NoteBoxInput = {
+          id: noteId,
+          title: typeof p.title === "string" ? p.title : "",
+          text: typeof p.text === "string" ? p.text : "",
+          x: typeof p.x === "number" ? p.x : Math.round(window.innerWidth * scale * 0.65),
+          y: typeof p.y === "number" ? p.y : Math.round(window.innerHeight * scale * 0.3),
+          anchorX: typeof p.anchor_x === "number" ? p.anchor_x : undefined,
+          anchorY: typeof p.anchor_y === "number" ? p.anchor_y : undefined,
+          scale,
+          color: draw.color || "#FF7246",
+          ttlMs: draw.ttl_ms ?? 45000,
+          updatedAt: Date.now(),
+        };
+        setNotes((prev) => reduceNoteBoxes(prev, { op: op === "update" ? "update" : "show", note }));
+        if (note.ttlMs > 0) {
+          const t = window.setTimeout(() => {
+            noteTimers.delete(noteId);
+            setNotes((prev) => reduceNoteBoxes(prev, { op: "dismiss", id: noteId }));
+          }, note.ttlMs);
+          noteTimers.set(noteId, t);
+        }
+        return;
+      }
+
       const id = nextId++;
       setItems((prev) => [...prev, { id, draw }]);
       const ttl = draw.ttl_ms ?? 3500;
@@ -74,7 +120,10 @@ export function Overlay() {
     });
 
     const unClear = api.onInkClear(() => {
+      noteTimers.forEach((t) => window.clearTimeout(t));
+      noteTimers.clear();
       setItems([]);
+      setNotes([]);
       setSayBubble(null);
     });
 
@@ -223,6 +272,7 @@ export function Overlay() {
 
     return () => {
       window.cancelAnimationFrame(raf);
+      window.removeEventListener("resize", onResize);
       unSnap.then((fn) => fn());
       unDraw.then((fn) => fn());
       unClear.then((fn) => fn());
@@ -231,12 +281,19 @@ export function Overlay() {
       window.clearTimeout(idleTimer);
       window.clearInterval(sayStreamTimer);
       window.clearTimeout(sayFadeTimer);
+      noteTimers.forEach((t) => window.clearTimeout(t));
       timers.forEach((t) => window.clearTimeout(t));
     };
   }, []);
 
   const num = (p: Record<string, number | string | boolean>, k: string, d = 0) =>
     typeof p[k] === "number" ? (p[k] as number) : d;
+  const scaled = (p: Record<string, number | string | boolean>, k: string, d = 0) => {
+    const s = typeof p.scale === "number" && p.scale > 0 ? p.scale : window.devicePixelRatio || 1;
+    return num(p, k, d) / s;
+  };
+
+  const placedNotes = useMemo(() => placeNoteBoxes(notes, viewport), [notes, viewport]);
 
   const expression: MascotExpression = clicking ? "clicking" : buddyState;
 
@@ -264,10 +321,10 @@ export function Overlay() {
               return (
                 <rect
                   key={id}
-                  x={num(p, "x")}
-                  y={num(p, "y")}
-                  width={num(p, "w", num(p, "width", 80))}
-                  height={num(p, "h", num(p, "height", 40))}
+                  x={scaled(p, "x")}
+                  y={scaled(p, "y")}
+                  width={scaled(p, "w", num(p, "width", 80))}
+                  height={scaled(p, "h", num(p, "height", 40))}
                   rx={8}
                   fill="none"
                   stroke={color}
@@ -279,9 +336,9 @@ export function Overlay() {
               return (
                 <circle
                   key={id}
-                  cx={num(p, "x", num(p, "cx"))}
-                  cy={num(p, "y", num(p, "cy"))}
-                  r={num(p, "r", num(p, "radius", 28))}
+                  cx={scaled(p, "x", num(p, "cx"))}
+                  cy={scaled(p, "y", num(p, "cy"))}
+                  r={scaled(p, "r", num(p, "radius", 28))}
                   fill="none"
                   stroke={color}
                   strokeWidth={3}
@@ -292,10 +349,10 @@ export function Overlay() {
               return (
                 <line
                   key={id}
-                  x1={num(p, "x1")}
-                  y1={num(p, "y1")}
-                  x2={num(p, "x2")}
-                  y2={num(p, "y2")}
+                  x1={scaled(p, "x1")}
+                  y1={scaled(p, "y1")}
+                  x2={scaled(p, "x2")}
+                  y2={scaled(p, "y2")}
                   stroke={color}
                   strokeWidth={3}
                   strokeLinecap="round"
@@ -305,10 +362,10 @@ export function Overlay() {
               return (
                 <line
                   key={id}
-                  x1={num(p, "x1")}
-                  y1={num(p, "y1")}
-                  x2={num(p, "x2")}
-                  y2={num(p, "y2")}
+                  x1={scaled(p, "x1")}
+                  y1={scaled(p, "y1")}
+                  x2={scaled(p, "x2")}
+                  y2={scaled(p, "y2")}
                   stroke={color}
                   strokeWidth={3}
                   strokeLinecap="round"
@@ -319,8 +376,8 @@ export function Overlay() {
               return (
                 <text
                   key={id}
-                  x={num(p, "x")}
-                  y={num(p, "y")}
+                  x={scaled(p, "x")}
+                  y={scaled(p, "y")}
                   fill={color}
                   fontSize={16}
                   fontWeight={600}
@@ -335,6 +392,72 @@ export function Overlay() {
           }
         })}
       </svg>
+
+      {/* Readable high-contrast on-screen answer boxes (click-through, non-obstructing, DPI-aware) */}
+      {placedNotes.map((box) => {
+        const lines = box.note.text
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        return (
+          <div key={box.note.id} className="pointer-events-none select-none">
+            {typeof box.anchorLogicalX === "number" && typeof box.anchorLogicalY === "number" && (
+              <span
+                className="absolute w-2.5 h-2.5 rounded-full pointer-events-none"
+                style={{
+                  left: box.anchorLogicalX - 5,
+                  top: box.anchorLogicalY - 5,
+                  background: box.note.color,
+                  boxShadow: `0 0 0 3px rgba(16, 18, 24, 0.72), 0 0 10px ${box.note.color}`,
+                }}
+              />
+            )}
+            <div
+              className="absolute pointer-events-none select-none rounded-2xl px-4 py-3 transition-all duration-200"
+              style={{
+                left: box.left,
+                top: box.top,
+                width: box.width,
+                background: "rgba(15, 17, 23, 0.90)",
+                backdropFilter: "blur(14px)",
+                border: "1px solid rgba(255, 114, 70, 0.36)",
+                boxShadow: "0 12px 32px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.08)",
+                color: "#F8F9FB",
+                fontFamily: "Segoe UI Variable, Segoe UI, system-ui, sans-serif",
+              }}
+            >
+              {box.note.title && (
+                <div
+                  className="text-[13px] font-semibold tracking-tight mb-1.5 flex items-center gap-1.5"
+                  style={{ color: "#FF8A65" }}
+                >
+                  <span
+                    className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ background: box.note.color }}
+                  />
+                  <span>{box.note.title}</span>
+                </div>
+              )}
+              <div className="space-y-1 text-[13.5px] leading-[1.45] text-[#F4F5F8]">
+                {lines.map((line, i) => {
+                  const isBullet = /^[-•*]\s+/.test(line);
+                  const clean = isBullet ? line.replace(/^[-•*]\s+/, "") : line;
+                  return isBullet ? (
+                    <div key={i} className="flex items-start gap-2">
+                      <span className="mt-[6px] w-1.5 h-1.5 rounded-full shrink-0 bg-[#FF8A65]/85" />
+                      <span>{clean}</span>
+                    </div>
+                  ) : (
+                    <p key={i} className="m-0">
+                      {clean}
+                    </p>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        );
+      })}
 
       {/* Skydive-style borderless streaming on-screen text answer */}
       {sayBubble && (

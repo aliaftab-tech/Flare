@@ -145,3 +145,29 @@ def is_stop(text: str) -> bool:
     # "stop, stop" / "arrête arrête"
     parts = s.split()
     return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
+
+
+_AMBIGUOUS_SKIP_PHRASES = {
+    "skip",
+    "skip it",
+    "skip this",
+    "skip that",
+    "skip karo",
+    "skip kro",
+    "skip kr",
+    "skip krdo",
+    "skip kardo",
+    "skip kar do",
+    "skip kr do",
+    "skip kar de",
+    "skip kr de",
+    "skip kar",
+}
+
+
+def is_ambiguous_skip(text: str) -> bool:
+    """True when the user gave a bare ambiguous 'skip' command without specifying
+    whether they mean skip ad, seek forward, or next video/track."""
+    s = _norm(clean_transcript(text))
+    s = _TRAIL.sub("", _LEAD.sub("", s)).strip()
+    return s in _AMBIGUOUS_SKIP_PHRASES

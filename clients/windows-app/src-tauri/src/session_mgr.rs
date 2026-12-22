@@ -225,13 +225,26 @@ fn show_ghost_cursor(app: &AppHandle, last_pointer_xy: &Arc<Mutex<Option<(i32, i
     );
 }
 
-fn ensure_overlay_visible(app: &AppHandle) -> (i32, i32) {
+fn ensure_overlay_visible_at(app: &AppHandle, target_xy: Option<(i32, i32)>) -> (i32, i32, f64) {
     if let Some(win) = app.get_webview_window("overlay") {
-        let mut origin = (0, 0);
-        if let Ok(Some(monitor)) = win.primary_monitor() {
+        let mut chosen = None;
+        if let Some((tx, ty)) = target_xy
+            && let Ok(monitors) = win.available_monitors()
+        {
+            chosen = monitors.into_iter().find(|m| {
+                let p = m.position();
+                let s = m.size();
+                tx >= p.x && tx < p.x + (s.width as i32) && ty >= p.y && ty < p.y + (s.height as i32)
+            });
+        }
+        if chosen.is_none() {
+            chosen = win.primary_monitor().ok().flatten();
+        }
+        let mut origin = (0, 0, 1.0);
+        if let Some(monitor) = chosen {
             let pos = monitor.position();
             let size = monitor.size();
-            origin = (pos.x, pos.y);
+            origin = (pos.x, pos.y, monitor.scale_factor().max(0.5));
             let _ = win.set_position(*pos);
             let _ = win.set_size(*size);
         }
@@ -239,7 +252,34 @@ fn ensure_overlay_visible(app: &AppHandle) -> (i32, i32) {
         let _ = win.show();
         return origin;
     }
-    (0, 0)
+    (0, 0, 1.0)
+}
+
+fn ensure_overlay_visible(app: &AppHandle) -> (i32, i32) {
+    let (ox, oy, _) = ensure_overlay_visible_at(app, None);
+    (ox, oy)
+}
+
+fn translate_draw_params_for_monitor(
+    params: &mut serde_json::Map<String, serde_json::Value>,
+    ox: i32,
+    oy: i32,
+    scale: f64,
+) {
+    let shift = |map: &mut serde_json::Map<String, serde_json::Value>, key: &str, delta: i32| {
+        if let Some(v) = map.get(key).and_then(|v| v.as_f64()) {
+            map.insert(key.to_string(), serde_json::json!((v - delta as f64).round()));
+        }
+    };
+    shift(params, "x", ox);
+    shift(params, "y", oy);
+    shift(params, "anchor_x", ox);
+    shift(params, "anchor_y", oy);
+    shift(params, "x1", ox);
+    shift(params, "y1", oy);
+    shift(params, "x2", ox);
+    shift(params, "y2", oy);
+    params.insert("scale".to_string(), serde_json::json!(scale));
 }
 
 #[cfg(windows)]
@@ -877,11 +917,24 @@ fn run_loop(
                             sp.push_pcm24k(&bytes);
                         }
                     }
-                    SessionEvent::InkDraw(draw) => {
+                    SessionEvent::InkDraw(mut draw) => {
                         if draw.shape == InkShape::Clear {
                             let _ = app.emit("freefall:ink-clear", ());
                         } else {
-                            ensure_overlay_visible(&app);
+                            let target_xy = draw
+                                .params
+                                .get("anchor_x")
+                                .and_then(|v| v.as_f64())
+                                .zip(draw.params.get("anchor_y").and_then(|v| v.as_f64()))
+                                .or_else(|| {
+                                    draw.params
+                                        .get("x")
+                                        .and_then(|v| v.as_f64())
+                                        .zip(draw.params.get("y").and_then(|v| v.as_f64()))
+                                })
+                                .map(|(x, y)| (x.round() as i32, y.round() as i32));
+                            let (ox, oy, scale) = ensure_overlay_visible_at(&app, target_xy);
+                            translate_draw_params_for_monitor(&mut draw.params, ox, oy, scale);
                             let dto = InkDrawDto {
                                 shape: shape_name(draw.shape).into(),
                                 params: draw.params,
@@ -1206,5 +1259,24 @@ fn run_loop(
                 let _ = app.emit("freefall:snapshot", snap);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_overlay_draw_coords_for_secondary_monitor_and_dpi() {
+        let mut params = serde_json::Map::new();
+        params.insert("x".into(), serde_json::json!(-1200));
+        params.insert("y".into(), serde_json::json!(450));
+        params.insert("anchor_x".into(), serde_json::json!(-1200));
+        params.insert("anchor_y".into(), serde_json::json!(450));
+        translate_draw_params_for_monitor(&mut params, -1920, 0, 1.5);
+        assert_eq!(params.get("x").and_then(|v| v.as_f64()), Some(720.0));
+        assert_eq!(params.get("y").and_then(|v| v.as_f64()), Some(450.0));
+        assert_eq!(params.get("anchor_x").and_then(|v| v.as_f64()), Some(720.0));
+        assert_eq!(params.get("scale").and_then(|v| v.as_f64()), Some(1.5));
     }
 }
