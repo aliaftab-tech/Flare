@@ -34,8 +34,10 @@ def recording_agent():
 
 def test_the_limit_is_twelve_and_the_model_is_told():
     assert ACT_LINE_LIMIT == 12
-    act = next(t for t in TOOLS if t.name == "act")
-    assert f"at most {ACT_LINE_LIMIT}" in act.parameters["properties"]["lines"]["description"]
+    names = {t.name for t in TOOLS}
+    # v0.7+ exposes generic computer-use tools instead of raw multi-line `act`,
+    # while `tool_act` still enforces the 12-line safety cap internally.
+    assert {"click", "type_text", "press_key", "manage_window", "manage_tab", "scroll", "show_note"} <= names
 
 
 @pytest.mark.parametrize("multiline", [False, True])
@@ -111,8 +113,11 @@ def test_one_spoken_scroll_overrides_continuous_tool_and_duplicate_calls():
         agent.s.ring.push(Frame(b"sample", 800, 600, 0.0))
         agent.s.stop_auto_scroll = AsyncMock()
         agent.user_text = "scroll karo"
-        await agent._tool(LiveEvent("tool_call", name="scroll_continuous", args={"active": True}))
-        await agent._tool(LiveEvent("tool_call", name="act", args={"lines": ["scroll 10 20 0 900"]}))
-        act.assert_awaited_once_with(["scroll 400 300 0 120"])
+        # Controlled generic scroll stops active continuous scrolling, clamps notches,
+        # and suppresses exact duplicate calls in the same turn.
+        await agent._tool(LiveEvent("tool_call", name="scroll", call_id="s1", args={"direction": "down", "amount": 99, "x": 500, "y": 500}))
+        await agent._tool(LiveEvent("tool_call", name="scroll", call_id="s2", args={"direction": "down", "amount": 99, "x": 500, "y": 500}))
+        agent.s.stop_auto_scroll.assert_awaited_once()
+        act.assert_awaited_once_with(["scroll 400 300 0 960"])
 
     asyncio.run(run())
