@@ -1013,14 +1013,15 @@ fn run_loop(
                         changed = true;
                     }
                     SessionEvent::Say(text) => {
-                        let (ox, oy) = ensure_overlay_visible(&app);
-                        let last_pt = last_pointer_xy.lock().ok().and_then(|g| *g);
+                        let _ = ensure_overlay_visible(&app);
+                        // Place concise Skydive-style replies cleanly centered slightly below
+                        // Flare's top indicator rather than near an arbitrary cursor corner.
                         let _ = app.emit(
                             "freefall:say",
                             SayOverlayEvent {
                                 text: text.clone(),
-                                x: last_pt.map(|(px, _)| px - ox),
-                                y: last_pt.map(|(_, py)| py - oy),
+                                x: None,
+                                y: None,
                             },
                         );
                         let mut s = snapshot.lock().unwrap();

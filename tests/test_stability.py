@@ -1606,6 +1606,40 @@ def test_pinned_tabs_either_one_media_audio_ad_availability_multistep_and_urdu_n
         n3 = await agent_n.tool_show_note(action="dismiss")
         assert n3["ok"] and n3["id"] == "err_box" and n3["active_note_count"] == 0
 
+        # 9. Silent-mode (`speak=False`) text replies automatically surface on screen:
+        #    short replies -> `say`, longer/multi-line replies -> `show_note`, zero double-display!
+        session_r, agent_r = windows_agent()
+        session_r.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        emitted = []
+        async def cap_emit(kind, **data):
+            emitted.append((kind, data))
+        session_r.emit = cap_emit
+
+        # 9a. Short reply surfaces as on-screen `say`
+        await agent_r._on_event(LiveEvent("activity", active=True))
+        await agent_r._on_event(LiveEvent("transcript_out", text="Haan, main aap ki baat sun raha hoon!"))
+        await agent_r._on_event(LiveEvent("turn_complete"))
+        say_evts = [d["text"] for k, d in emitted if k == "say"]
+        assert say_evts == ["Haan, main aap ki baat sun raha hoon!"]
+
+        # 9b. Multi-line / detailed Urdu reply surfaces as readable `show_note`
+        emitted.clear()
+        await agent_r._on_event(LiveEvent("activity", active=True))
+        long_reply = "یہ مسئلہ نیٹ ورک ٹائم آؤٹ کی وجہ سے ہوا ہے۔\n- پہلے انٹرنیٹ کنکشن چیک کریں\n- پھر صفحہ دوبارہ لوڈ کریں"
+        await agent_r._on_event(LiveEvent("transcript_out", text=long_reply))
+        await agent_r._on_event(LiveEvent("turn_complete"))
+        note_evts = [d for k, d in emitted if k == "ink.draw" and d.get("params", {}).get("kind") == "note"]
+        assert len(note_evts) == 1 and "نیٹ ورک" in note_evts[0]["params"]["text"]
+
+        # 9c. If tool_say already ran in that turn, turn_complete does NOT double-display!
+        emitted.clear()
+        await agent_r._on_event(LiveEvent("activity", active=True))
+        await agent_r._tool(LiveEvent("tool_call", call_id="sy1", name="say", args={"text": "Already shown"}), "hi")
+        await agent_r._on_event(LiveEvent("transcript_out", text="Already shown"))
+        await agent_r._on_event(LiveEvent("turn_complete"))
+        say_evts2 = [d["text"] for k, d in emitted if k == "say"]
+        assert say_evts2 == ["Already shown"]
+
     asyncio.run(run())
 
 

@@ -119,7 +119,7 @@ export function defaultReservedRects(vp: Viewport): Rect[] {
       left: Math.round(vp.width / 2 - buddyW / 2),
       top: 0,
       width: buddyW,
-      height: 92,
+      height: 108,
     },
   ];
 }
@@ -183,15 +183,15 @@ export function placeNoteBoxes(
           // top-center indicator when space allows, adapting left/right if space is occupied.
           {
             side: "below",
-            rect: clampRect({ left: Math.round(vp.width / 2 - width / 2), top: 98, width, height }, vp),
+            rect: clampRect({ left: Math.round(vp.width / 2 - width / 2), top: 114, width, height }, vp),
           },
           {
             side: "right",
-            rect: clampRect({ left: Math.round(vp.width / 2 + 124), top: 98, width, height }, vp),
+            rect: clampRect({ left: Math.round(vp.width / 2 + 124), top: 114, width, height }, vp),
           },
           {
             side: "left",
-            rect: clampRect({ left: Math.round(vp.width / 2 - 124 - width), top: 98, width, height }, vp),
+            rect: clampRect({ left: Math.round(vp.width / 2 - 124 - width), top: 114, width, height }, vp),
           },
           {
             side: "fallback",

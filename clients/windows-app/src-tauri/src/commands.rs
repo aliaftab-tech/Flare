@@ -660,7 +660,7 @@ pub fn resize_orb(app: AppHandle, width: f64, height: f64) {
         return;
     };
     let clamped_w = width.clamp(112.0, 248.0).round();
-    let clamped_h = height.clamp(68.0, 88.0).round();
+    let clamped_h = height.clamp(88.0, 112.0).round();
     let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
     let old_pos = win.outer_position().ok();
     let old_size = win.outer_size().ok();

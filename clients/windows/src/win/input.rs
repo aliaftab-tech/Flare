@@ -316,20 +316,25 @@ fn execute_ghost_pointer(
                 click_count += 1;
             }
             PlannedEvent::Scroll { dx, dy } => {
+                // `dx`/`dy` are in wheel lines (3 lines = 1 Windows detent of 120 units).
+                // Use `keys::wheel_units` (40 units/line) instead of multiplying by 120
+                // so a single scroll step moves a natural human distance rather than 3×!
+                let wy = i32::from(keys::wheel_units(dy).unwrap_or(0));
+                let wx = i32::from(keys::wheel_units(dx).unwrap_or(0));
                 let mut recs = Vec::new();
-                if dy != 0 {
+                if wy != 0 {
                     recs.push(Record::Mouse {
                         dx: 0,
                         dy: 0,
-                        data: (dy as i32).saturating_mul(120),
+                        data: wy,
                         flags: keys::MOUSEEVENTF_WHEEL,
                     });
                 }
-                if dx != 0 {
+                if wx != 0 {
                     recs.push(Record::Mouse {
                         dx: 0,
                         dy: 0,
-                        data: (dx as i32).saturating_mul(120),
+                        data: wx,
                         flags: keys::MOUSEEVENTF_HWHEEL,
                     });
                 }

@@ -142,11 +142,11 @@ export function Overlay() {
       const dpr = window.devicePixelRatio || 1;
       const fallbackX = Math.round(window.innerWidth * 0.5);
       // Skydive-style default placement: centered slightly below Flare's top-center indicator
-      const fallbackY = 114;
+      const fallbackY = 128;
       const rawX = typeof msg.x === "number" ? msg.x / dpr : fallbackX;
       const rawY = typeof msg.y === "number" ? msg.y / dpr - 56 : fallbackY;
       const lx = Math.max(180, Math.min(window.innerWidth - 180, rawX));
-      const ly = Math.max(106, Math.min(window.innerHeight - 96, rawY));
+      const ly = Math.max(118, Math.min(window.innerHeight - 96, rawY));
       const id = saySeq++;
       setSayBubble({ id, fullText: clean, shownChars: 2, x: lx, y: ly });
       sayStreamTimer = window.setInterval(() => {

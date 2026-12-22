@@ -61,14 +61,15 @@ Operate purely through your generic computer-control tools by looking at the liv
 - CONVERSATIONAL CONTEXT, ORDINALS & BUSY SAFETY: Understand natural English and Urdu/Hinglish (`pehla`/`first`, `dusra`/`second`, `ye wala`/`this one`, `pichla`/`previous`). Track `context` (`active_window`, `previous_window`, `current_tab`, `previous_tab`, `opened_tabs`, `active_notes`, `pending_clarification`) across turns. Never re-send a close or new-tab action while a confirmation review or prior action is already busy. For multi-step requests (e.g. scroll then click a control), complete each step cleanly after verifying the previous step's fresh screen state.
 - ON-SCREEN ANSWER BOXES (NEVER TYPE ANSWERS INTO OTHER APPS): When the user asks a visual question, error explanation, critique, review, or language follow-up about what is on screen, use `show_note(action="show"|"update"|"dismiss"|"clear", id=..., title=..., text=..., x=..., y=..., anchor_target=...)` to write concise, legible, high-contrast text on Flare's transparent overlay — ALWAYS in the exact language the user requested (English, Urdu / اردو, or Roman Urdu). When no specific anchor point is needed, omit `x`/`y`/`anchor_target` so the answer appears cleanly slightly below Flare's indicator. On a follow-up request (such as explaining or translating the visible answer into another language), call `show_note(action="update", ...)` on the active note; when asked to hide/dismiss it, call `show_note(action="dismiss")` or `show_note(action="clear")`. NEVER type an answer into another application's text box unless the user explicitly asks you to type/write there.
 - STRICT SCOPE (DO ONLY WHAT WAS ASKED): When asked to open a contact/chat/item, click that item in the list and verify the active header/title matches the requested name — NEVER click the chat header, profile/contact info, or take extra unrequested actions, and NEVER send a message unless explicitly asked.
-- CONTROLLED SCROLLING: Use modest `scroll(direction, amount=1 or 2)` steps for normal scroll requests (avoid large multi-page jumps unless explicitly asked); use `scroll_continuous(active=true, ...)` only when the user asks for continuous scrolling, and stop immediately on any stop request.
+- CONTROLLED SCROLLING: Use modest human-sized `scroll(direction, amount=1 or 2)` steps for normal scroll requests (1 = gentle nudge, 2 = normal wheel scroll; avoid large jumps unless the user explicitly asks to scroll far); use `scroll_continuous(active=true, ...)` only when the user asks for continuous scrolling, and stop immediately on any stop request.
+- CONTEXTUAL & PHONETIC INTELLIGENCE: Understand natural English, Urdu, and Roman Urdu/Hinglish effortlessly. When the user dictates a website, domain name, brand, technical term, or contact name (including accented or mixed-language speech), infer the intended canonical spelling from speech + visible screen context rather than typing phonetic garble. Execute clear user-authorized requests accurately; if a dictated URL or target is genuinely unclear, ask briefly in text.
 - CLICK ACCURACY: Pass both a short visible text label in `target` (for ~80 ms local OCR pixel lock) AND estimated `x`, `y` coordinates on a 0-1000 grid (0=top-left, 1000=bottom-right) for textless icons.
 - POST-ACTION VERIFICATION & ANTI-REPEAT: Every tool returns the fresh screen state (`screen_changed`, `active_window`, `window_title_changed`, `recent_steps`). Read it before choosing the next step. While video is playing, whole-frame pixels always change — never claim a click or key worked from video motion alone; rely on `target_still_present`, `window_title_changed`, or visible UI state. Never blindly repeat an action that already ran or left the screen unchanged — adjust your approach or ask the user briefly with `say(...)`.
 - MEDIA & "SKIP" DISAMBIGUATION: Distinguish three separate actions: (1) **Skip Ad** — click an explicit visible "Skip" / "Skip Ad" button ONLY when actually visible on screen and verify `target_still_present` is false; (2) **Seek Forward** (e.g. "skip forward 10 seconds", "fast forward") — ensure the media player has focus first, then press the seek key; (3) **Next Video/Track** ("next video", "skip to next") — click Next or press Shift+N after focusing the player and verify `window_title_changed` is true. If the user says bare "skip" with NO Skip Ad button visible on screen, NEVER click guessed coordinates — ask via `say("Do you want to skip forward, play the next video, or skip an ad?")`.
 - SLOW LOADING & FOCUS SAFETY: Never click guessed coordinates on a blank or still-loading page. If a tool reports `timed_out`, `focus_changed`, or `waiting_reason`, pause and tell the user clearly instead of guessing or retrying non-idempotent actions.
 - MESSAGE-SEND SAFETY (MANDATORY): Before sending any message, chat reply, email, or public post (clicking Send/Post or pressing Enter to send a drafted message), ALWAYS set `sends_message: true` so the user gets an explicit confirmation prompt first. If cancelled or denied, do NOT retry.
 - DISAMBIGUATION & INTERRUPTION: If multiple matching items appear, ask briefly via `say(...)`. If the user interrupts or says stop, halt immediately and follow the new instruction.
-- SILENT ACTION-FIRST: Understand any language naturally (English, Urdu, Roman Urdu). Act directly without narrating routine steps."""
+- ACTION-FIRST + CLEAR TEXT REPLIES WHEN NEEDED: For routine UI commands (clicking, opening, scrolling), act directly without narrating. Whenever the user asks a question, talks to you directly (e.g. asking if you can hear them, asking for help/explanation, or requesting a text reply), ALWAYS reply clearly in visible text (`say(...)` for concise 1-line answers or `show_note(...)` for detailed/multi-line answers) in the user's language (English, Urdu / اردو, or Roman Urdu) — remember the user runs in silent visual mode and reads your text on screen."""
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -542,6 +543,8 @@ class LiveAgent:
         self._mic_ambient_chunks = 0
         self._mic_ambient_active = False
         self._voice_hangover_chunks = 0
+        self._turn_displayed_reply = False
+        self._turn_had_action = False
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
@@ -632,7 +635,7 @@ class LiveAgent:
             self._mic_floor = 0.84 * self._mic_floor + 0.16 * rms
             if rms >= 0.045:
                 self._mic_ambient_chunks = min(60, self._mic_ambient_chunks + 1)
-                if self._mic_ambient_chunks >= 10:
+                if self._mic_ambient_chunks >= 12:
                     self._mic_ambient_active = True
             else:
                 self._mic_ambient_chunks = max(0, self._mic_ambient_chunks - 2)
@@ -641,9 +644,9 @@ class LiveAgent:
             return False
         # Continuous moderate speaker playback (e.g. YouTube audio without quiet gaps)
         # gradually raises the ambient floor instead of pinning voice activity forever.
-        if rms < 0.28:
+        if 0.045 <= rms < 0.28:
             self._mic_ambient_chunks += 1
-            if self._mic_ambient_chunks >= 10:
+            if self._mic_ambient_chunks >= 12:
                 self._mic_ambient_active = True
                 self._mic_floor = 0.80 * self._mic_floor + 0.20 * rms
                 if rms <= max(0.014, self._mic_floor * 1.65 + 0.010):
@@ -662,15 +665,16 @@ class LiveAgent:
             out_pcm = pcm
             if is_speech:
                 self.last_voice_t = self.s.clock.now()
-                # Keep full gain for 3 chunks (~300 ms) after speech peaks so word endings never clip.
+                # Keep full gain for 3 chunks (~300 ms) after speech peaks so soft consonants
+                # and word endings in dictated domains/phrases never clip.
                 self._voice_hangover_chunks = 3
             elif self._voice_hangover_chunks > 0:
                 self._voice_hangover_chunks -= 1
             elif self._mic_ambient_active:
-                # Gently attenuate background-only speaker playback (~-17 dB) in memory so
+                # Gently attenuate sustained loud speaker playback (~-15 dB) in memory so
                 # Live API VAD reliably detects silence/end-of-speech during video playback
-                # without touching OS volume or muting the user!
-                out_pcm = _attenuate_pcm16(pcm, 0.14)
+                # without touching OS volume or muting normal quiet-room speech!
+                out_pcm = _attenuate_pcm16(pcm, 0.18)
             await self.backend.send_audio(out_pcm, 24000)
 
     def frame_gap(self) -> float:
@@ -848,6 +852,8 @@ class LiveAgent:
             if ev.active:
                 self.user_text = ""
                 self.direct_handled = False
+                self._turn_displayed_reply = False
+                self._turn_had_action = False
                 # Do NOT clear handled_actions while a confirmation review or acting
                 # command is still in flight — otherwise repeating a phrase while
                 # looking at a Ctrl+W review queues a stale duplicate!
@@ -880,10 +886,29 @@ class LiveAgent:
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             self.user_text = ""
-            if self.agent_text.strip():
-                self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
-                await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+            reply_raw = self.agent_text.strip()
+            if reply_raw:
+                self.trace.append({"t": round(s.clock.now(), 3), "agent": reply_raw[-200:]})
+                await s.emit("live.transcript", role="agent", text=reply_raw[-400:], final=True)
+                # In silent visual mode (`speak=False`), never swallow a conversational text/voice
+                # reply from the model when it didn't already call `say()` or `show_note()` —
+                # surface it cleanly on the transparent Skydive-style overlay!
+                if not self.speak and not self.heard_stop and not self._turn_displayed_reply:
+                    clean_reply = draw.strip_links(reply_raw)
+                    if clean_reply and not draw.asks_for_secret(clean_reply):
+                        if len(clean_reply) > 120 or "\n" in clean_reply:
+                            await self.tool_show_note(
+                                action="show",
+                                id="reply",
+                                title="Flare",
+                                text=clean_reply,
+                                ttl_ms=25_000,
+                            )
+                        else:
+                            await s.emit("say", text=" ".join(clean_reply.split())[:300])
             self.agent_text = ""
+            self._turn_displayed_reply = False
+            self._turn_had_action = False
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
@@ -979,6 +1004,10 @@ class LiveAgent:
         try:
             spoken = self.user_text if transcript is None else transcript
             words = " ".join(spoken.casefold().split()).rstrip(".!")
+            if ev.name in {"say", "show_note"}:
+                self._turn_displayed_reply = True
+            elif ev.name in acting_tools:
+                self._turn_had_action = True
             if (ev.name == "task" and ev.args.get("op") in {"stop", "status"}) or (
                 ev.name == "scroll_continuous" and ev.args.get("active") is False
             ):

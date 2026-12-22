@@ -114,7 +114,7 @@ const unanchored = placeNoteBoxes(
   viewport
 );
 assert.equal(unanchored[0].side, "below");
-assert.ok(unanchored[0].top >= 92 && unanchored[0].top <= 115, `expected slightly below indicator, got top=${unanchored[0].top}`);
+assert.ok(unanchored[0].top >= 108 && unanchored[0].top <= 125, `expected slightly below indicator, got top=${unanchored[0].top}`);
 assert.ok(Math.abs((unanchored[0].left + unanchored[0].width / 2) - viewport.width / 2) <= 2, "first unanchored note should be centered");
 assert.equal(rectsOverlap(unanchored[0], unanchored[1], 10), false, "second unanchored note must adapt without overlapping");
 
