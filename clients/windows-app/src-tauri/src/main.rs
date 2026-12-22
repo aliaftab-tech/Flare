@@ -569,6 +569,7 @@ fn main() {
             commands::delete_routine,
             commands::run_routine,
             commands::clear_overlay,
+            commands::resize_orb,
         ])
         .run(tauri::generate_context!())
         .expect("error running Flare for Windows");

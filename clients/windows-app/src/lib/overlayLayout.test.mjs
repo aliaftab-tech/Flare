@@ -104,4 +104,18 @@ assert.equal(state.find((n) => n.id === "n4"), undefined);
 state = reduceNoteBoxes(state, { op: "clear" });
 assert.equal(state.length, 0);
 
+// 5. Unanchored Skydive-style written answers sit centered slightly below Flare's top indicator
+//    and adapt cleanly without overlapping when a second unanchored box appears.
+const unanchored = placeNoteBoxes(
+  [
+    { id: "ans1", title: "Explanation", text: "Error explained clearly.", x: 640, y: 120, scale: 1, color: "#FF7246", ttlMs: 45000, updatedAt: 1 },
+    { id: "ans2", title: "اردو وضاحت", text: "یہ خرابی نیٹ ورک کی وجہ سے ہوئی ہے۔", x: 640, y: 120, scale: 1, color: "#FF7246", ttlMs: 45000, updatedAt: 2 },
+  ],
+  viewport
+);
+assert.equal(unanchored[0].side, "below");
+assert.ok(unanchored[0].top >= 92 && unanchored[0].top <= 115, `expected slightly below indicator, got top=${unanchored[0].top}`);
+assert.ok(Math.abs((unanchored[0].left + unanchored[0].width / 2) - viewport.width / 2) <= 2, "first unanchored note should be centered");
+assert.equal(rectsOverlap(unanchored[0], unanchored[1], 10), false, "second unanchored note must adapt without overlapping");
+
 console.log("OVERLAY_LAYOUT_TESTS: ALL PASSED");

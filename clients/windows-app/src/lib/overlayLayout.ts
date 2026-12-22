@@ -111,15 +111,15 @@ function clampRect(rect: Rect, vp: Viewport): Rect {
   };
 }
 
-/** Default UI keep-out zones (Drop Buddy pill at top-center). */
+/** Default UI keep-out zones (compact Drop Buddy pill at top-center). */
 export function defaultReservedRects(vp: Viewport): Rect[] {
-  const buddyW = 300;
+  const buddyW = 220;
   return [
     {
       left: Math.round(vp.width / 2 - buddyW / 2),
       top: 0,
       width: buddyW,
-      height: 112,
+      height: 92,
     },
   ];
 }
@@ -159,24 +159,45 @@ export function placeNoteBoxes(
       height: 28,
     };
 
-    const candidates: Array<{ side: PlacedNoteBox["side"]; rect: Rect }> = [
-      {
-        side: "right",
-        rect: clampRect({ left: anchor.x + ANCHOR_CLEARANCE, top: anchor.y - Math.round(height * 0.35), width, height }, vp),
-      },
-      {
-        side: "left",
-        rect: clampRect({ left: anchor.x - width - ANCHOR_CLEARANCE, top: anchor.y - Math.round(height * 0.35), width, height }, vp),
-      },
-      {
-        side: "below",
-        rect: clampRect({ left: anchor.x - Math.round(width / 2), top: anchor.y + ANCHOR_CLEARANCE, width, height }, vp),
-      },
-      {
-        side: "above",
-        rect: clampRect({ left: anchor.x - Math.round(width / 2), top: anchor.y - height - ANCHOR_CLEARANCE, width, height }, vp),
-      },
-    ];
+    const candidates: Array<{ side: PlacedNoteBox["side"]; rect: Rect }> = hasAnchor
+      ? [
+          {
+            side: "right",
+            rect: clampRect({ left: anchor.x + ANCHOR_CLEARANCE, top: anchor.y - Math.round(height * 0.35), width, height }, vp),
+          },
+          {
+            side: "left",
+            rect: clampRect({ left: anchor.x - width - ANCHOR_CLEARANCE, top: anchor.y - Math.round(height * 0.35), width, height }, vp),
+          },
+          {
+            side: "below",
+            rect: clampRect({ left: anchor.x - Math.round(width / 2), top: anchor.y + ANCHOR_CLEARANCE, width, height }, vp),
+          },
+          {
+            side: "above",
+            rect: clampRect({ left: anchor.x - Math.round(width / 2), top: anchor.y - height - ANCHOR_CLEARANCE, width, height }, vp),
+          },
+        ]
+      : [
+          // Skydive-style unanchored written answers: cleanly centered slightly below Flare's
+          // top-center indicator when space allows, adapting left/right if space is occupied.
+          {
+            side: "below",
+            rect: clampRect({ left: Math.round(vp.width / 2 - width / 2), top: 98, width, height }, vp),
+          },
+          {
+            side: "right",
+            rect: clampRect({ left: Math.round(vp.width / 2 + 124), top: 98, width, height }, vp),
+          },
+          {
+            side: "left",
+            rect: clampRect({ left: Math.round(vp.width / 2 - 124 - width), top: 98, width, height }, vp),
+          },
+          {
+            side: "fallback",
+            rect: clampRect({ left: Math.round(vp.width / 2 - width / 2), top: Math.round(vp.height * 0.24), width, height }, vp),
+          },
+        ];
 
     const conflicts = (r: Rect, checkAnchor: boolean): boolean => {
       if (checkAnchor && hasAnchor && rectsOverlap(r, anchorGuard, 0)) return true;

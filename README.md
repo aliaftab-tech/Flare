@@ -61,7 +61,7 @@
   <a href="https://github.com/aliaftab-tech/Flare/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20Windows%20Installer-0078D4?style=for-the-badge&logo=windows" alt="Download latest Flare Windows installer from GitHub Releases"></a>
 </p>
 
-1. Download `Flare_<version>_x64-setup.exe` and `SHA256SUMS.txt` from the [GitHub Releases page](https://github.com/aliaftab-tech/Flare/releases/latest) (current release: **`v0.7.4`** → `Flare_0.7.4_x64-setup.exe`).
+1. Download `Flare_<version>_x64-setup.exe` and `SHA256SUMS.txt` from the [GitHub Releases page](https://github.com/aliaftab-tech/Flare/releases/latest) (current release: **`v0.7.5`** → `Flare_0.7.5_x64-setup.exe`).
 2. *(Recommended)* Verify the installer checksum in PowerShell before running:
    ```powershell
    Get-FileHash .\Flare_0.7.1_x64-setup.exe -Algorithm SHA256
@@ -190,7 +190,7 @@ When you configure API keys for multiple providers in **Settings → Providers**
 
 ## Measured Performance & Limits
 
-The numbers below were measured locally on Windows 11 (x64) during `v0.5.0`–`v0.7.4` development and reflect specific test conditions — real-world end-to-end latency varies with network conditions, provider load, and target app rendering speed:
+The numbers below were measured locally on Windows 11 (x64) during `v0.5.0`–`v0.7.5` development and reflect specific test conditions — real-world end-to-end latency varies with network conditions, provider load, and target app rendering speed:
 
 | Component | Measured Result | Measurement Conditions |
 | --- | --- | --- |

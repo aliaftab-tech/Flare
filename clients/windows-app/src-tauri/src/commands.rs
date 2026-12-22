@@ -650,3 +650,27 @@ pub fn clear_overlay(app: AppHandle) {
         let _ = win.hide();
     }
 }
+
+/// Tightly fit the floating `orb` window to its visible pill width while keeping
+/// its horizontal center fixed so invisible transparent margins never intercept
+/// clicks on adjacent browser tabs.
+#[tauri::command]
+pub fn resize_orb(app: AppHandle, width: f64, height: f64) {
+    let Some(win) = app.get_webview_window("orb") else {
+        return;
+    };
+    let clamped_w = width.clamp(112.0, 248.0).round();
+    let clamped_h = height.clamp(68.0, 88.0).round();
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let old_pos = win.outer_position().ok();
+    let old_size = win.outer_size().ok();
+    let _ = win.set_size(tauri::LogicalSize::new(clamped_w, clamped_h));
+    if let (Some(pos), Some(sz)) = (old_pos, old_size) {
+        let new_w_px = (clamped_w * scale).round() as i32;
+        let center_x = pos.x + (sz.width as i32) / 2;
+        let next_x = center_x - new_w_px / 2;
+        if (next_x - pos.x).abs() >= 1 {
+            let _ = win.set_position(tauri::PhysicalPosition::new(next_x, pos.y));
+        }
+    }
+}

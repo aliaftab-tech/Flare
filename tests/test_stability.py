@@ -1430,6 +1430,186 @@ def test_randomized_unfamiliar_ui_prefetch_revalidation_ambiguity_and_timeout_sa
     asyncio.run(run())
 
 
+def test_pinned_tabs_either_one_media_audio_ad_availability_multistep_and_urdu_notes():
+    import array
+    import math
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from freefall.live.resolve import Resolver
+
+    def frame_jpg(color=(24, 28, 38)):
+        im = Image.new("RGB", (320, 200), color)
+        ImageDraw.Draw(im).rectangle([20, 20, 280, 170], fill=(70, 125, 200))
+        b = BytesIO()
+        im.save(b, "JPEG", quality=75)
+        return b.getvalue()
+
+    def pcm_tone(rms: float, ms: int = 100, rate: int = 24000, freq: float = 340.0) -> bytes:
+        n = int(rate * ms / 1000)
+        amp = min(32767.0, rms * math.sqrt(2.0) * 32768.0)
+        return array.array("h", (int(amp * math.sin(2.0 * math.pi * freq * i / rate)) for i in range(n))).tobytes()
+
+    def measure_rms(pcm: bytes) -> float:
+        a = array.array("h")
+        a.frombytes(pcm[: len(pcm) // 2 * 2])
+        return math.sqrt(sum(x * x for x in a) / len(a)) / 32768.0 if a else 0.0
+
+    async def run():
+        f1, f2 = frame_jpg((24, 28, 38)), frame_jpg((200, 210, 224))
+
+        # 1. Close "previous tab" uses immediate-left non-pinned tab in strip order,
+        #    preserves far-left pinned tab, zero tab cycling, no redundant confirm!
+        session, agent = windows_agent()
+        session.state["frontmost_app"] = "Inbox - Mail - Boreal Browser"
+        session.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        tabs = [
+            {"id": "t_pin", "role": "tab", "title": "Pinned App", "x": 10, "y": 10, "w": 42, "h": 28},
+            {"id": "t_adj", "role": "tab", "title": "Release Notes", "x": 60, "y": 10, "w": 185, "h": 28},
+            {"id": "t_cur", "role": "tab", "title": "Inbox - Mail", "x": 255, "y": 10, "w": 185, "h": 28},
+        ]
+        async def ax_tabs():
+            return list(tabs)
+        agent.resolver = Resolver(ax_tabs, None, session.ring.newest, ring=session.ring)
+        # History visited the pinned tab earlier — tab-strip order must still pick "Release Notes"!
+        agent.ctx.observe_window("Pinned App - Boreal Browser")
+        agent.ctx.observe_window("Inbox - Mail - Boreal Browser")
+        acted = []
+        async def tab_act(lines):
+            acted.extend(lines)
+            if lines[0].startswith("click "):
+                cx = int(lines[0].split()[1])
+                if 60 <= cx <= 245:
+                    session.state["frontmost_app"] = "Release Notes - Boreal Browser"
+            elif "__tab_close__" in lines[0]:
+                session.state["frontmost_app"] = "Inbox - Mail - Boreal Browser"
+            session.ring.push(Frame(f2, 1280, 720, session.clock.now() + 0.01, seq=session.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session.live_act.side_effect = tab_act
+
+        r_close_prev = await agent.tool_manage_tab(action="close", target="previous tab")
+        assert r_close_prev["ok"] and r_close_prev.get("closed_tab") == "Release Notes"
+        assert not any("__tab_next__" in l or "__tab_previous__" in l for l in acted)
+        assert acted == ["click 152 24", 'open "__tab_close__"']
+
+        # When ONLY a pinned tab sits to the left, preserve it instead of closing!
+        tabs[:] = [
+            {"id": "t_pin", "role": "tab", "title": "Pinned App", "x": 10, "y": 10, "w": 42, "h": 28},
+            {"id": "t_cur", "role": "tab", "title": "Inbox - Mail", "x": 60, "y": 10, "w": 185, "h": 28},
+        ]
+        agent.resolver.invalidate_cache()
+        session.state["frontmost_app"] = "Inbox - Mail - Boreal Browser"
+        r_pin_guard = await agent.tool_manage_tab(action="close", target="previous")
+        assert r_pin_guard["ok"] is False and r_pin_guard.get("pinned_protected") is True
+
+        # 2. Two matching tabs -> 1 short clarification -> "either one" resolves cleanly (0 nested prompts)
+        tabs[:] = [
+            {"id": "t_m1", "role": "tab", "title": "Clip One - Stream", "x": 60, "y": 10, "w": 190, "h": 28},
+            {"id": "t_m2", "role": "tab", "title": "Clip Two - Stream", "x": 260, "y": 10, "w": 190, "h": 28},
+            {"id": "t_home", "role": "tab", "title": "Home", "x": 460, "y": 10, "w": 150, "h": 28},
+        ]
+        agent.resolver.invalidate_cache()
+        session.state["frontmost_app"] = "Home - Boreal Browser"
+        acted.clear()
+        r_amb = await agent.tool_manage_tab(action="close", target="Stream")
+        assert r_amb["ok"] is False and r_amb.get("needs_clarification") is True
+        agent.user_text = "either one"
+        r_either = await agent.tool_manage_tab(action="close", target="Stream")
+        assert r_either["ok"] is True and not r_either.get("needs_clarification")
+        assert any("__tab_close__" in l for l in acted)
+
+        # 3. Missing tab never cycles through unrelated tabs
+        acted.clear()
+        r_missing = await agent.tool_manage_tab(action="switch", target="DoesNotExist")
+        assert r_missing["ok"] is False and r_missing.get("target_not_found") is True
+        assert acted == []
+
+        # 4. Opening a bare domain reuses an existing visible New Tab (0 extra tabs)
+        tabs[:] = [
+            {"id": "t_home", "role": "tab", "title": "Home", "x": 60, "y": 10, "w": 170, "h": 28},
+            {"id": "t_nt", "role": "tab", "title": "New Tab", "x": 240, "y": 10, "w": 160, "h": 28},
+        ]
+        agent.resolver.invalidate_cache()
+        session.state["frontmost_app"] = "Home - Boreal Browser"
+        acted.clear()
+        r_url = await agent.tool_open_app("mail.example.org")
+        assert r_url["ok"] and r_url.get("reused_blank_tab") is True
+        assert acted == ["click 320 24", "press ctrl+l", 'type "https://mail.example.org"', "press enter"]
+
+        # 5. Live audio playback attenuation: quiet room passes untouched; continuous playback
+        #    attenuates background (~-17 dB) while preserving full-gain user speech!
+        session_a, agent_a = windows_agent()
+        sent_audio = []
+        async def capture_audio(pcm, rate=24000):
+            sent_audio.append(pcm)
+        agent_a.backend.send_audio = capture_audio
+        t_audio = asyncio.create_task(agent_a._audio())
+        # Quiet room chunk passes unmodified
+        quiet_chunk = pcm_tone(0.015, 100)
+        agent_a.feed_audio(quiet_chunk)
+        # Sustained speaker playback (22 chunks @ 0.14 RMS) -> 3 speech chunks @ 0.42 -> 6 playback chunks
+        for _ in range(22):
+            agent_a.feed_audio(pcm_tone(0.14, 100))
+        for _ in range(3):
+            agent_a.feed_audio(pcm_tone(0.42, 100, freq=520.0))
+        for _ in range(6):
+            agent_a.feed_audio(pcm_tone(0.14, 100))
+        agent_a.feed_audio(None)  # type: ignore[arg-type]
+        await t_audio
+        assert abs(measure_rms(sent_audio[0]) - 0.015) < 0.002  # quiet room untouched
+        assert measure_rms(sent_audio[21]) < 0.04  # sustained media playback attenuated
+        assert measure_rms(sent_audio[24]) > 0.36  # user speech passes at full gain
+        assert measure_rms(sent_audio[-1]) < 0.04  # returns to quiet floor after hangover
+
+        # 6. Ad control availability: unskippable ad (no visible Skip control) never guesses;
+        #    visible Skip control clicks and verifies removal.
+        session_ad, agent_ad = windows_agent()
+        session_ad.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        ad_cands = [{"id": "ad_timer", "role": "text", "title": "Ad 1 of 2 - 0:12", "x": 820, "y": 480, "w": 110, "h": 28}]
+        async def ax_ad():
+            return list(ad_cands)
+        agent_ad.resolver = Resolver(ax_ad, None, session_ad.ring.newest, ring=session_ad.ring)
+        await agent_ad._on_event(LiveEvent("transcript_in", text="skip", final=True))
+        await agent_ad._tool(LiveEvent("tool_call", call_id="ad1", name="click", args={"x": 850, "y": 680}), "skip")
+        ad_rep = agent_ad._reply.await_args.args[-1]
+        assert ad_rep["ok"] is False and ad_rep.get("needs_clarification") is True
+        assert session_ad.live_act.await_count == 0
+
+        # 7. Modest scroll + multi-step sequence: unconfirmed scroll MUST NOT kill follow-up click!
+        session_m, agent_m = windows_agent()
+        session_m.state["frontmost_app"] = "Channel - Boreal Browser"
+        session_m.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        async def ax_m():
+            return [{"id": "btn_sub", "role": "button", "title": "Subscribe", "x": 600, "y": 400, "w": 120, "h": 36}]
+        agent_m.resolver = Resolver(ax_m, None, session_m.ring.newest, ring=session_m.ring)
+        m_acted = []
+        m_step = [0]
+        async def m_act(lines):
+            m_step[0] += 1
+            m_acted.extend(lines)
+            if m_step[0] >= 2:
+                session_m.ring.push(Frame(f2, 1280, 720, session_m.clock.now() + 0.01, seq=session_m.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        session_m.live_act.side_effect = m_act
+        await agent_m._on_event(LiveEvent("transcript_in", text="scroll down then subscribe", final=True))
+        await agent_m._tool(LiveEvent("tool_call", call_id="m1", name="scroll", args={"direction": "down", "amount": 2}), "scroll down then subscribe")
+        await agent_m._tool(LiveEvent("tool_call", call_id="m2", name="click", args={"target": "Subscribe"}), "scroll down then subscribe")
+        assert m_acted == ["scroll 640 360 0 240", "click 660 418"]
+
+        # 8. On-screen written answers: English -> Urdu (RTL) follow-up update without explicit id -> dismiss without id!
+        session_n, agent_n = windows_agent()
+        session_n.ring.push(Frame(f1, 1280, 720, 1.0, seq=2, changed=True))
+        n1 = await agent_n.tool_show_note(action="show", id="err_box", title="Connection Error", text="Network request timed out.")
+        n2 = await agent_n.tool_show_note(action="update", title="نیٹ ورک خرابی", text="انٹرنیٹ کنکشن کا وقت ختم ہو گیا ہے۔")
+        assert n1["ok"] and n2["ok"] and n2["id"] == "err_box" and n2["active_note_count"] == 1
+        snap = agent_n.ctx.compact_snapshot()
+        assert snap.get("active_notes") and snap["active_notes"][0]["id"] == "err_box"
+        n3 = await agent_n.tool_show_note(action="dismiss")
+        assert n3["ok"] and n3["id"] == "err_box" and n3["active_note_count"] == 0
+
+    asyncio.run(run())
+
+
+
 
 
 

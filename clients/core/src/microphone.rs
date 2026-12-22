@@ -29,13 +29,13 @@ pub enum Speech {
 impl SpeechGate {
     pub fn push(&mut self, level: f32, samples: usize) -> Speech {
         if self.elapsed == 0 {
-            let start = (self.floor * 1.65 + 0.012).clamp(0.06, 0.85);
+            let start = (self.floor * 1.42 + 0.015).clamp(0.06, 0.72);
             if level < start {
                 self.onset = 0;
                 // Asymmetric attack/release floor tracker: rises promptly toward
-                // fluctuating playback peaks (250 ms) and decays slowly (1400 ms)
-                // so ongoing YouTube audio peaks do not keep resetting `quiet`.
-                let tau_ms = if level > self.floor { 250 } else { 1400 };
+                // fluctuating playback peaks (250 ms) and decays smoothly (800 ms)
+                // so playback dips promptly restore normal speech sensitivity.
+                let tau_ms = if level > self.floor { 250 } else { 800 };
                 let weight = 1.0 - (-(samples as f32) / (MS * tau_ms) as f32).exp();
                 self.floor += weight * (level - self.floor);
                 return Speech::Waiting;
@@ -95,7 +95,10 @@ impl SpeechGate {
             let floor = if learned_steady {
                 self.high
             } else if learned_band {
-                self.band_high.max(self.floor)
+                // Settle at the balanced band midpoint rather than pinning to the
+                // loudest playback peak so modest user speech still triggers Start!
+                let mid = self.band_low + (self.band_high - self.band_low) * 0.45;
+                mid.max(self.floor)
             } else {
                 self.floor
             };
@@ -157,6 +160,31 @@ mod tests {
             assert_eq!(events[3].1, Speech::End);
             assert!(events[3].0 <= 3600, "user 'skip' should end promptly after speech: {:?}", events[3]);
         }
+    }
+
+    #[test]
+    fn modest_user_voice_still_triggers_over_louder_fluctuating_media_playback() {
+        // Louder fluctuating video audio (0.18..0.32) followed by modest user speech (0.45)
+        // must still trigger Speech::Start and Speech::End cleanly instead of locking out the user!
+        let mut gate = SpeechGate::default();
+        let mut events = vec![];
+        for ms in (0..4600).step_by(20) {
+            let video_bg = match (ms / 120) % 4 {
+                0 => 0.18,
+                1 => 0.32,
+                2 => 0.21,
+                _ => 0.29,
+            };
+            let level = if (2600..3050).contains(&ms) { 0.45 } else { video_bg };
+            let state = gate.push(level, 20 * MS);
+            if matches!(state, Speech::Start | Speech::End) {
+                events.push((ms, state));
+            }
+        }
+        assert_eq!(events.len(), 4, "events={events:?}");
+        assert_eq!(events[2].1, Speech::Start);
+        assert!((2600..=2720).contains(&events[2].0), "user start={:?}", events[2]);
+        assert_eq!(events[3].1, Speech::End);
     }
 
     #[test]

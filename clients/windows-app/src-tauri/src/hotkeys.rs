@@ -47,13 +47,17 @@ pub fn register_shortcuts(app: &AppHandle, settings: &AppSettings) -> Result<(),
 
 pub fn show_orb(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("orb") {
-        // Position compact Drop Buddy + status pill cleanly at top-center of the primary monitor.
+        // Position compact Drop Buddy + status pill cleanly at top-center of the primary monitor
+        // using its tight actual window width so transparent margins never block adjacent tabs.
         if let Ok(Some(monitor)) = win.primary_monitor() {
             let size = monitor.size();
             let scale = monitor.scale_factor();
-            let w_px = (300.0 * scale) as i32;
+            let w_px = win
+                .outer_size()
+                .map(|s| s.width as i32)
+                .unwrap_or_else(|_| (156.0 * scale).round() as i32);
             let x = (size.width as i32 - w_px) / 2;
-            let y = (10.0 * scale) as i32;
+            let y = (8.0 * scale).round() as i32;
             let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
         }
         let _ = win.show();

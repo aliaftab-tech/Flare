@@ -240,6 +240,7 @@ export const api = {
   deleteRoutine: (id: string) => invoke<RoutineRecord[]>("delete_routine", { id }),
   runRoutine: (id: string) => invoke<void>("run_routine", { id }),
   clearOverlay: () => invoke<void>("clear_overlay"),
+  resizeOrb: (width: number, height: number) => invoke<void>("resize_orb", { width, height }),
 
   onSnapshot: (cb: (snap: SessionSnapshot) => void): Promise<UnlistenFn> =>
     listen<SessionSnapshot>("freefall:snapshot", (e) => cb(e.payload)),

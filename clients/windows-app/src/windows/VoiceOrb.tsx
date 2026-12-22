@@ -1,15 +1,18 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { DropBuddy } from "../components/DropBuddy";
 import { api, applyTheme, type BuddyState, type SessionSnapshot } from "../lib/tauri";
 
 /**
  * Compact top-center floating Drop Buddy + sleek matte status pill
  * (restores the classic floating flame mascot above `[• Listening ■]`,
- * positioned cleanly at the top-center of the screen).
+ * dynamically sized to hug the visible pill so invisible margins never block
+ * adjacent browser tabs).
  */
 export function VoiceOrb() {
   const [snap, setSnap] = useState<SessionSnapshot | null>(null);
   const [micLevel, setMicLevel] = useState(0);
+  const pillRef = useRef<HTMLDivElement | null>(null);
+  const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
 
   useEffect(() => {
     api.getSnapshot().then(setSnap).catch(() => {});
@@ -23,6 +26,24 @@ export function VoiceOrb() {
       un2.then((fn) => fn());
     };
   }, []);
+
+  useEffect(() => {
+    const el = pillRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const sync = () => {
+      const rect = el.getBoundingClientRect();
+      const targetW = Math.max(116, Math.min(244, Math.ceil(rect.width) + 12));
+      const targetH = 76;
+      if (Math.abs(targetW - lastSizeRef.current.w) >= 3 || targetH !== lastSizeRef.current.h) {
+        lastSizeRef.current = { w: targetW, h: targetH };
+        api.resizeOrb(targetW, targetH).catch(() => {});
+      }
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [snap?.label, snap?.detail, snap?.buddy_state, snap?.live_on, snap?.ptt_active]);
 
   const rawState = (snap?.buddy_state ?? "idle") as BuddyState;
   const liveOn = snap?.live_on ?? false;
@@ -99,6 +120,7 @@ export function VoiceOrb() {
 
       {/* Sleek compact matte status pill: [• Status ■] */}
       <div
+        ref={pillRef}
         data-tauri-drag-region className="ff-orb drag-region mt-1 h-[28px] pl-3 pr-1.5 rounded-full flex items-center gap-2 border ff-card-shadow"
         style={{
           background: "var(--ff-pill-bg)",

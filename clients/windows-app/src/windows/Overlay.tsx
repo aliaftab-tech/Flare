@@ -141,11 +141,12 @@ export function Overlay() {
       }
       const dpr = window.devicePixelRatio || 1;
       const fallbackX = Math.round(window.innerWidth * 0.5);
-      const fallbackY = Math.round(Math.min(window.innerHeight * 0.42, 340));
+      // Skydive-style default placement: centered slightly below Flare's top-center indicator
+      const fallbackY = 114;
       const rawX = typeof msg.x === "number" ? msg.x / dpr : fallbackX;
       const rawY = typeof msg.y === "number" ? msg.y / dpr - 56 : fallbackY;
       const lx = Math.max(180, Math.min(window.innerWidth - 180, rawX));
-      const ly = Math.max(96, Math.min(window.innerHeight - 96, rawY));
+      const ly = Math.max(106, Math.min(window.innerHeight - 96, rawY));
       const id = saySeq++;
       setSayBubble({ id, fullText: clean, shownChars: 2, x: lx, y: ly });
       sayStreamTimer = window.setInterval(() => {
@@ -423,13 +424,15 @@ export function Overlay() {
                 border: "1px solid rgba(255, 114, 70, 0.36)",
                 boxShadow: "0 12px 32px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.08)",
                 color: "#F8F9FB",
-                fontFamily: "Segoe UI Variable, Segoe UI, system-ui, sans-serif",
+                fontFamily: "'Segoe UI Variable', 'Segoe UI', 'Nirmala UI', 'Tahoma', system-ui, sans-serif",
               }}
+              dir="auto"
             >
               {box.note.title && (
                 <div
                   className="text-[13px] font-semibold tracking-tight mb-1.5 flex items-center gap-1.5"
                   style={{ color: "#FF8A65" }}
+                  dir="auto"
                 >
                   <span
                     className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
@@ -438,17 +441,17 @@ export function Overlay() {
                   <span>{box.note.title}</span>
                 </div>
               )}
-              <div className="space-y-1 text-[13.5px] leading-[1.45] text-[#F4F5F8]">
+              <div className="space-y-1 text-[13.5px] leading-[1.55] text-[#F4F5F8]" dir="auto">
                 {lines.map((line, i) => {
                   const isBullet = /^[-•*]\s+/.test(line);
                   const clean = isBullet ? line.replace(/^[-•*]\s+/, "") : line;
                   return isBullet ? (
-                    <div key={i} className="flex items-start gap-2">
-                      <span className="mt-[6px] w-1.5 h-1.5 rounded-full shrink-0 bg-[#FF8A65]/85" />
+                    <div key={i} className="flex items-start gap-2" dir="auto">
+                      <span className="mt-[7px] w-1.5 h-1.5 rounded-full shrink-0 bg-[#FF8A65]/85" />
                       <span>{clean}</span>
                     </div>
                   ) : (
-                    <p key={i} className="m-0">
+                    <p key={i} className="m-0" dir="auto">
                       {clean}
                     </p>
                   );
@@ -475,8 +478,10 @@ export function Overlay() {
             color: "#F8F8FA",
             fontSize: 14,
             fontWeight: 500,
-            lineHeight: 1.35,
+            lineHeight: 1.45,
+            fontFamily: "'Segoe UI Variable', 'Segoe UI', 'Nirmala UI', 'Tahoma', system-ui, sans-serif",
           }}
+          dir="auto"
         >
           <span>{sayBubble.fullText.slice(0, sayBubble.shownChars)}</span>
           <span

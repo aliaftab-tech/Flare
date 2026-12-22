@@ -14,11 +14,11 @@ from typing import Any
 
 _BROWSER_SUFFIX_RE = re.compile(
     r"\s+[-–—]\s+(?:Google\s+Chrome|Microsoft(?:\u200b)?\s+Edge|Mozilla\s+Firefox|"
-    r"Brave|Opera|Vivaldi|Arc|Zen\s+Browser|Waterfox|Chromium)(?:\s*\([^)]*\))?\s*$",
+    r"Brave|Opera|Vivaldi|Arc|Zen\s+Browser|Waterfox|Chromium|[A-Za-z0-9_.]+\s+Browser)(?:\s*\([^)]*\))?\s*$",
     re.I,
 )
 _BROWSER_EXE_RE = re.compile(
-    r"\b(?:chrome|google\s+chrome|msedge|microsoft\s+edge|edge|firefox|brave|opera|vivaldi|arc|chromium)\b",
+    r"\b(?:chrome|google\s+chrome|msedge|microsoft\s+edge|edge|firefox|brave|opera|vivaldi|arc|chromium|browser)\b",
     re.I,
 )
 _UNSAVED_TITLE_RE = re.compile(
@@ -237,6 +237,16 @@ class ActionRecord:
 
 
 @dataclass
+class PendingClarification:
+    kind: str  # "tab" | "click"
+    action: str
+    query: str
+    candidates: list[str] = field(default_factory=list)
+    asked_at: float = 0.0
+    turn_count_at_ask: int = 0
+
+
+@dataclass
 class ConversationContext:
     """Observable conversational state across turns (windows, tabs, corrections, notes)."""
 
@@ -247,6 +257,7 @@ class ConversationContext:
     closed_tabs: list[str] = field(default_factory=list)
     active_notes: dict[str, NoteRecord] = field(default_factory=dict)
     last_action: ActionRecord | None = None
+    pending_clarification: PendingClarification | None = None
 
     def record_utterance(self, text: str) -> bool:
         """Record a finalized user utterance; returns True if it looks like a correction."""
@@ -382,6 +393,40 @@ class ConversationContext:
             evicted.append(oldest_id)
         return evicted
 
+    def latest_note_id(self) -> str | None:
+        if not self.active_notes:
+            return None
+        return max(self.active_notes.values(), key=lambda n: n.updated_t).id
+
+    def set_clarification(
+        self, kind: str, action: str, query: str, candidates: list[str], *, now: float = 0.0
+    ) -> None:
+        self.pending_clarification = PendingClarification(
+            kind=kind,
+            action=action,
+            query=" ".join((query or "").strip().casefold().split()),
+            candidates=list(candidates[:6]),
+            asked_at=now,
+            turn_count_at_ask=len(self.turns),
+        )
+
+    def matches_pending_clarification(
+        self, kind: str, action: str, query: str, *, now: float = 0.0, max_age_s: float = 35.0
+    ) -> bool:
+        pc = self.pending_clarification
+        if pc is None:
+            return False
+        if pc.kind != kind or pc.action != action:
+            return False
+        if max_age_s > 0 and now > 0 and pc.asked_at > 0 and (now - pc.asked_at) > max_age_s:
+            self.pending_clarification = None
+            return False
+        q = " ".join((query or "").strip().casefold().split())
+        return not q or q == pc.query or q in pc.query or pc.query in q
+
+    def clear_clarification(self) -> None:
+        self.pending_clarification = None
+
     def dismiss_note(self, note_id: str) -> bool:
         return self.active_notes.pop(note_id, None) is not None
 
@@ -404,4 +449,11 @@ class ConversationContext:
             snap["opened_tabs"] = self.opened_tabs[-3:]
         if self.active_notes:
             snap["active_notes"] = [n.brief() for n in self.active_notes.values()]
+        if self.pending_clarification is not None:
+            snap["pending_clarification"] = {
+                "kind": self.pending_clarification.kind,
+                "action": self.pending_clarification.action,
+                "query": self.pending_clarification.query,
+                "options": self.pending_clarification.candidates[:4],
+            }
         return snap
