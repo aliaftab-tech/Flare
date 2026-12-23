@@ -1646,6 +1646,9 @@ class Session:
         if agent is None:
             return
         starts = self.live_starts
+        self.drop_audio()
+        self.audio_overflow = False
+        self.auto_scrolling = False
         try:
             await agent.close()
         finally:
@@ -1653,6 +1656,8 @@ class Session:
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             if notify and self.live is None and self.live_starts == starts:
+                with suppress(Exception):
+                    await self.emit("computer.scroll.continuous", active=False, direction="down", speed=0.0)
                 detail = {"error": "live session closed"} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 

@@ -361,7 +361,7 @@ class WireSink(Executor):
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
-            display = observed.get("opened_app")
+            display = observed.get("opened_app") or observed.get("opened")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
         return result

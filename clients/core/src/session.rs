@@ -769,6 +769,13 @@ impl<T: Transport> Client<T> {
                 self.events.push_back(SessionEvent::InkDraw(d.clone()));
             }
             BrainEvent::LiveState(s) => {
+                if !s.on {
+                    // Voice session ended: drop any queued session-bound commands and
+                    // immediately release held mouse/keyboard input so nothing leaks.
+                    self.queue.clear();
+                    self.wake = None;
+                    self.release_input();
+                }
                 self.events.push_back(SessionEvent::LiveState(s.clone()));
             }
             BrainEvent::LiveTranscript(t) => {
@@ -1000,7 +1007,7 @@ impl<T: Transport> Client<T> {
         }
         let opened = self.b.input.open(name)?;
         self.events.push_back(SessionEvent::CommandExecuted);
-        Ok(json!({ "via": "launch", "opened": opened, "kind": "app" }))
+        Ok(json!({ "via": "launch", "opened": opened, "opened_app": opened, "kind": "app" }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -1256,5 +1263,57 @@ mod tests {
         assert_eq!(reply_env.kind, ev::CONFIRM_REPLY);
         assert_eq!(reply_env.data["confirm_id"], json!("c_1"));
         assert_eq!(reply_env.data["approved"], json!(true));
+    }
+
+    #[test]
+    fn live_state_off_drops_pending_commands_and_releases_held_input() {
+        let (client_t, mut brain_t) = crate::transport::mem_pair();
+        let (backends, state) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-windows/0.7");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        cfg.scope = CaptureScope::FullScreen { display: 1 };
+        let mut client = Client::new(cfg, client_t, backends);
+
+        let created = json!({
+            "type": ev::SESSION_CREATED,
+            "id": "b1",
+            "session": "s_live_end",
+            "ts": 0.1,
+            "data": { "session": "s_live_end", "brain": "freefall/0.7" }
+        })
+        .to_string();
+        brain_t.send_text(created).unwrap();
+        client.start(Duration::from_secs(1)).unwrap();
+        let _ = brain_t.recv(Duration::from_millis(200)).unwrap();
+
+        // Queue a pending click command, then send live.state(on=false).
+        client.queue.push_back(WireCommand {
+            cmd_id: "c_pending".into(),
+            line: "click 10 10".into(),
+            seq: Some(1),
+            frame_seq: Some(1),
+            mode: Some(Mode::Drive),
+            element: None,
+            target: None,
+        });
+        let live_off = json!({
+            "type": ev::LIVE_STATE,
+            "id": "b2",
+            "session": "s_live_end",
+            "ts": 0.2,
+            "data": { "on": false, "provider": "gemini-live:gemini-live-1" }
+        })
+        .to_string();
+        brain_t.send_text(live_off).unwrap();
+        client.pump(Duration::from_millis(200)).unwrap();
+
+        assert!(client.queue.is_empty(), "pending commands must be cleared on live.state off");
+        assert!(
+            !state.released.borrow().is_empty(),
+            "held input must be released on live.state off"
+        );
+        let evs = client.drain_events();
+        assert!(matches!(evs.last(), Some(SessionEvent::LiveState(ls)) if !ls.on && ls.error.is_none()));
     }
 }

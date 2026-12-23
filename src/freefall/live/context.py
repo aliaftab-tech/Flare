@@ -410,11 +410,34 @@ class PlanMilestone:
 class ActivePlan:
     goal: str
     milestones: list[PlanMilestone] = field(default_factory=list)
+    completion_criterion: str = ""
+    required_components: list[str] = field(default_factory=list)
+    verified_components: list[str] = field(default_factory=list)
     created_t: float = 0.0
     updated_t: float = 0.0
 
+    def missing_components(self) -> list[str]:
+        done_low = {c.casefold() for c in self.verified_components}
+        return [c for c in self.required_components if c.casefold() not in done_low]
+
+    def mark_component_verified(self, component: str) -> bool:
+        clean = " ".join((component or "").split())
+        if not clean:
+            return False
+        low = clean.casefold()
+        # Match existing required component canonically if present
+        canon = next((c for c in self.required_components if c.casefold() == low or low in c.casefold() or c.casefold() in low), clean)
+        if canon.casefold() not in {c.casefold() for c in self.verified_components}:
+            self.verified_components.append(canon)
+        return True
+
     def is_complete(self) -> bool:
-        return bool(self.milestones) and all(m.status in {"done", "skipped"} for m in self.milestones)
+        has_work = bool(self.milestones) or bool(self.required_components)
+        if not has_work:
+            return False
+        milestones_ok = all(m.status in {"done", "skipped"} for m in self.milestones)
+        components_ok = len(self.missing_components()) == 0
+        return milestones_ok and components_ok
 
     def next_pending(self) -> PlanMilestone | None:
         for m in self.milestones:
@@ -425,13 +448,22 @@ class ActivePlan:
     def brief(self) -> dict[str, Any]:
         done_n = sum(1 for m in self.milestones if m.status == "done")
         nxt = self.next_pending()
-        return {
+        missing = self.missing_components()
+        out: dict[str, Any] = {
             "goal": self.goal[:120],
             "completed": done_n,
             "total": len(self.milestones),
+            "objective_complete": self.is_complete(),
             "next_step": nxt.brief() if nxt is not None else None,
             "milestones": [m.brief() for m in self.milestones[:8]],
         }
+        if self.completion_criterion:
+            out["completion_criterion"] = self.completion_criterion[:160]
+        if self.required_components:
+            out["required_components"] = list(self.required_components[:10])
+            out["verified_components"] = list(self.verified_components[:10])
+            out["missing_components"] = missing[:10]
+        return out
 
 
 @dataclass
@@ -558,15 +590,36 @@ class ConversationContext:
         self.last_turn_kind = classify_turn_kind(clean)
         return is_followup_correction(clean)
 
-    def start_plan(self, goal: str, milestones: list[str], *, now: float = 0.0) -> ActivePlan:
-        """Start a compact verifiable milestone plan for a multi-step objective."""
+    def start_plan(
+        self,
+        goal: str,
+        milestones: list[str] = (),
+        *,
+        completion_criterion: str = "",
+        required_components: list[str] = (),
+        now: float = 0.0,
+    ) -> ActivePlan:
+        """Start a compact verifiable milestone/component plan for a multi-step or multi-part objective."""
         clean_goal = " ".join((goal or "").split())[:160]
         items = [
             PlanMilestone(index=i, title=" ".join(str(m).split())[:100])
-            for i, m in enumerate(milestones[:8])
+            for i, m in enumerate(list(milestones or ())[:8])
             if str(m).strip()
         ]
-        self.active_plan = ActivePlan(goal=clean_goal, milestones=items, created_t=now, updated_t=now)
+        comps = [
+            " ".join(str(c).split())[:60]
+            for c in list(required_components or ())[:10]
+            if str(c).strip()
+        ]
+        crit = " ".join((completion_criterion or "").split())[:200]
+        self.active_plan = ActivePlan(
+            goal=clean_goal,
+            milestones=items,
+            completion_criterion=crit,
+            required_components=comps,
+            created_t=now,
+            updated_t=now,
+        )
         return self.active_plan
 
     def complete_milestone(self, index: int, *, evidence: str = "", now: float = 0.0) -> bool:

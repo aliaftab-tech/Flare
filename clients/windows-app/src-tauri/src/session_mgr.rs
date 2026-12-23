@@ -153,6 +153,19 @@ pub fn spawn_session(
     })
 }
 
+fn apply_live_ended_snapshot(s: &mut SessionSnapshot) {
+    finalize_active_task(s, "done");
+    s.live_on = false;
+    s.ptt_active = false;
+    s.agent_speaking = false;
+    s.user_speaking = false;
+    s.mic_level = 0.0;
+    s.pending_confirm = None;
+    s.buddy_state = "idle".into();
+    s.label = "Ready".into();
+    s.detail = None;
+}
+
 fn update_snapshot(app: &AppHandle, snapshot: &Arc<Mutex<SessionSnapshot>>, f: impl FnOnce(&mut SessionSnapshot)) {
     let cloned = {
         let mut s = snapshot.lock().unwrap();
@@ -606,23 +619,36 @@ fn run_loop(
                     let was_hands_free = hands_free_on;
                     live_on = false;
                     hands_free_on = false;
+                    task_active = false;
+                    post_action_capture_at = None;
+                    continuous_scroll = None;
                     speech_gate = SpeechGate::default();
                     vad_preroll.clear();
                     _mic = None;
                     if let Some(sp) = &speaker {
                         sp.clear();
                     }
+                    let _ = app.emit("freefall:mic-level", 0.0f32);
+                    let _ = app.emit("freefall:ink-clear", ());
+                    let _ = app.emit(
+                        "freefall:cursor",
+                        AiCursorEvent {
+                            x: -100,
+                            y: -100,
+                            clicking: false,
+                            active: false,
+                        },
+                    );
+                    if let Some(win) = app.get_webview_window("confirm") {
+                        let _ = win.hide();
+                    }
+                    if let Some(win) = app.get_webview_window("overlay") {
+                        let _ = win.hide();
+                    }
                     if !was_hands_free {
                         let _ = client.send_live_stop();
                     }
-                    update_snapshot(&app, &snapshot, |s| {
-                        s.live_on = false;
-                        s.agent_speaking = false;
-                        s.user_speaking = false;
-                        s.mic_level = 0.0;
-                        s.buddy_state = "idle".into();
-                        s.label = "Ready".into();
-                    });
+                    update_snapshot(&app, &snapshot, apply_live_ended_snapshot);
                 }
                 SessionCmd::StartPtt => {
                     client.resume();
@@ -674,6 +700,10 @@ fn run_loop(
                     });
                 }
                 SessionCmd::AudioChunk(pcm) => {
+                    let ptt_on = snapshot.lock().map(|s| s.ptt_active).unwrap_or(false);
+                    if !live_on && !ptt_on {
+                        continue;
+                    }
                     let _ = client.send_audio(&pcm);
                 }
                 SessionCmd::VadAudioChunk(pcm, level) => {
@@ -950,6 +980,43 @@ fn run_loop(
                         // voice listening keeps working on Groq/NVIDIA/OpenRouter/Windows SAPI!
                         if !ls.on && ls.error.is_some() && live_on && !hands_free_on {
                             let _ = tx_audio.send(SessionCmd::StartHandsFree);
+                            continue;
+                        }
+                        if !ls.on && ls.error.is_none() {
+                            // Clean voice-initiated or server-confirmed session end:
+                            // release WASAPI mic immediately, stop audio playback/scroll,
+                            // clear overlays, reset listening indicator, and keep desktop app alive!
+                            live_on = false;
+                            hands_free_on = false;
+                            task_active = false;
+                            post_action_capture_at = None;
+                            continuous_scroll = None;
+                            speech_gate = SpeechGate::default();
+                            vad_preroll.clear();
+                            _mic = None;
+                            if let Some(sp) = &speaker {
+                                sp.clear();
+                            }
+                            let _ = app.emit("freefall:mic-level", 0.0f32);
+                            let _ = app.emit("freefall:ink-clear", ());
+                            let _ = app.emit(
+                                "freefall:cursor",
+                                AiCursorEvent {
+                                    x: -100,
+                                    y: -100,
+                                    clicking: false,
+                                    active: false,
+                                },
+                            );
+                            if let Some(win) = app.get_webview_window("confirm") {
+                                let _ = win.hide();
+                            }
+                            if let Some(win) = app.get_webview_window("overlay") {
+                                let _ = win.hide();
+                            }
+                            let mut s = snapshot.lock().unwrap();
+                            apply_live_ended_snapshot(&mut s);
+                            changed = true;
                             continue;
                         }
                         let mut s = snapshot.lock().unwrap();
@@ -1279,5 +1346,39 @@ mod tests {
         assert_eq!(params.get("y").and_then(|v| v.as_f64()), Some(450.0));
         assert_eq!(params.get("anchor_x").and_then(|v| v.as_f64()), Some(720.0));
         assert_eq!(params.get("scale").and_then(|v| v.as_f64()), Some(1.5));
+    }
+
+    #[test]
+    fn live_ended_snapshot_resets_listening_indicator_while_keeping_app_available() {
+        let mut snap = SessionSnapshot::default();
+        snap.active = true;
+        snap.live_on = true;
+        snap.ptt_active = true;
+        snap.agent_speaking = true;
+        snap.user_speaking = true;
+        snap.mic_level = 0.72;
+        snap.buddy_state = "listening".into();
+        snap.label = "Listening".into();
+        snap.detail = Some("Working".into());
+        snap.pending_confirm = Some(PendingConfirm {
+            confirm_id: "c1".into(),
+            summary: "Send?".into(),
+            countdown_s: 30.0,
+            target_x: None,
+            target_y: None,
+        });
+
+        apply_live_ended_snapshot(&mut snap);
+
+        assert!(snap.active, "desktop app session must remain available for a fresh voice session");
+        assert!(!snap.live_on);
+        assert!(!snap.ptt_active);
+        assert!(!snap.agent_speaking);
+        assert!(!snap.user_speaking);
+        assert_eq!(snap.mic_level, 0.0);
+        assert!(snap.pending_confirm.is_none());
+        assert_eq!(snap.buddy_state, "idle");
+        assert_eq!(snap.label, "Ready");
+        assert!(snap.detail.is_none());
     }
 }

@@ -2200,6 +2200,433 @@ def test_multilingual_speech_grounding_phonetics_alternatives_and_ambiguity():
     asyncio.run(run_live_event())
 
 
+def test_brightness_native_no_pixel_wait_quick_settings_fallback_and_errors():
+    """Regression suite for Failure #1 (Brightness):
+    - Native WMI brightness succeeds WITHOUT waiting for DXGI framebuffer pixel change
+      (hardware backlight never changes screen pixels!) and parses wire readback.
+    - When WMI returns `brightness_unavailable`, falls back safely via Win+A Quick Settings
+      strictly on the Brightness slider (NEVER clicking Wi-Fi) and closes with Escape.
+    - When BOTH WMI and Quick Settings lack a Brightness slider, closes Quick Settings
+      and reports `unsupported=True` honestly (no premature refusal).
+    - Runtime `brightness_error` is NOT misclassified as `unsupported=True`.
+    """
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from freefall.live.resolve import Resolver
+
+    def make_jpg(w=1280, h=720, box=None, color=(30, 120, 220)) -> bytes:
+        im = Image.new("RGB", (w, h), (242, 244, 248))
+        if box is not None:
+            ImageDraw.Draw(im).rectangle(box, fill=color)
+        buf = BytesIO()
+        im.save(buf, "JPEG", quality=85)
+        return buf.getvalue()
+
+    async def run():
+        # 1. Native WMI brightness works even when ZERO new screen frames arrive (no pixel diff!)
+        s1, a1 = windows_agent()
+        s1.ring.push(Frame(make_jpg(), 1280, 720, 1.0, seq=2, changed=False))
+        acted1 = []
+        async def act_native_bright(lines):
+            acted1.extend(lines)
+            # Notice: intentionally push NO new frame (real hardware brightness changes 0 pixels!)
+            return [f"{lines[0]} (ok: brightness: prev=100 now=85 delta=-15)"]
+        s1.live_act.side_effect = act_native_bright
+        r1 = await a1.tool_system_control(target="brightness", action="decrease")
+        assert r1["ok"] is True and r1["verified"] is True and r1["objective_complete"] is True
+        assert r1["previous_brightness"] == 100 and r1["brightness"] == 85
+        assert r1["verification_via"] == "native_os"
+        assert acted1 == ['open "__sys_brightness__ decrease 15"']
+
+        # 2. Quick Settings UI fallback when WMI reports brightness_unavailable:
+        #    opens Win+A, clicks strictly on Brightness slider (never Wi-Fi), verifies local change, presses Esc!
+        s2, a2 = windows_agent()
+        qs_f1 = make_jpg(box=(920, 560, 1200, 595), color=(190, 195, 205))
+        qs_f2 = make_jpg(box=(920, 560, 1080, 595), color=(40, 130, 235))
+        s2.ring.push(Frame(qs_f1, 1280, 720, 1.0, seq=2, changed=True))
+        qs_cands = [
+            {"id": "qs_wifi", "role": "button", "title": "Wi-Fi", "x": 920, "y": 420, "w": 90, "h": 48},
+            {"id": "qs_bright", "role": "slider", "title": "Brightness", "x": 920, "y": 560, "w": 280, "h": 32},
+        ]
+        async def ax_qs():
+            return list(qs_cands)
+        a2.resolver = Resolver(ax_qs, None, s2.ring.newest, ring=s2.ring)
+        acted2 = []
+        async def act_qs(lines):
+            acted2.extend(lines)
+            ln = lines[0]
+            if "__sys_brightness__" in ln:
+                return [f"{ln} (error: brightness_unavailable: no WMI)"]
+            if ln.startswith("click "):
+                s2.ring.push(Frame(qs_f2, 1280, 720, s2.clock.now() + 0.01, seq=s2.ring.seq + 1, changed=True))
+            else:
+                s2.ring.push(Frame(qs_f1, 1280, 720, s2.clock.now() + 0.01, seq=s2.ring.seq + 1, changed=True))
+            return [f"{ln} (ok)"]
+        s2.live_act.side_effect = act_qs
+        r2 = await a2.tool_system_control(target="brightness", action="decrease", amount=20)
+        assert r2["ok"] is True and r2["verified"] is True and r2["verification_via"] == "quick_settings_ui"
+        assert "press win+a" in acted2 and "press escape" in acted2
+        # Verify click landed strictly inside the Brightness slider (y=560..592), NEVER on Wi-Fi (y=420..468)!
+        click_cmds = [c for c in acted2 if c.startswith("click ")]
+        assert len(click_cmds) == 1
+        cx, cy = map(int, click_cmds[0].split()[1:3])
+        assert 920 <= cx <= 1200 and 560 <= cy <= 592, f"expected click on Brightness slider, got ({cx},{cy})"
+
+        # 3. Truly unsupported display (WMI unavailable AND no Brightness slider in Quick Settings):
+        #    closes Quick Settings with Escape and reports unsupported=True honestly!
+        s3, a3 = windows_agent()
+        s3.ring.push(Frame(qs_f1, 1280, 720, 1.0, seq=2, changed=True))
+        async def ax_no_bright():
+            return [{"id": "qs_wifi", "role": "button", "title": "Wi-Fi", "x": 920, "y": 420, "w": 90, "h": 48}]
+        a3.resolver = Resolver(ax_no_bright, None, s3.ring.newest, ring=s3.ring)
+        acted3 = []
+        async def act_unavail(lines):
+            acted3.extend(lines)
+            ln = lines[0]
+            if "__sys_brightness__" in ln:
+                return [f"{ln} (error: brightness_unavailable: external monitor)"]
+            s3.ring.push(Frame(qs_f1, 1280, 720, s3.clock.now() + 0.01, seq=s3.ring.seq + 1, changed=True))
+            return [f"{ln} (ok)"]
+        s3.live_act.side_effect = act_unavail
+        r3 = await a3.tool_system_control(target="brightness", action="decrease")
+        assert r3["ok"] is False and r3["verified"] is False and r3["unsupported"] is True
+        assert not any(c.startswith("click ") for c in acted3), "must never click Wi-Fi when Brightness slider is absent"
+        assert "press escape" in acted3
+
+        # 4. Runtime brightness_error must NOT be misreported as unsupported=True
+        s4, a4 = windows_agent()
+        s4.ring.push(Frame(qs_f1, 1280, 720, 1.0, seq=2, changed=True))
+        async def act_err(lines):
+            return [f"{lines[0]} (error: brightness_error: transient WMI failure)"]
+        s4.live_act.side_effect = act_err
+        r4 = await a4.tool_system_control(target="brightness", action="decrease")
+        assert r4["ok"] is False and r4.get("unsupported") is False
+
+    asyncio.run(run())
+
+
+def test_canvas_scoped_drawing_partial_vs_complete_and_goal_level_verification():
+    """Regression suite for Failures #2 & #3 (Paint multi-part drawing & goal-level intelligence):
+    - Multi-part drawing > 12 segments (20 segments) chunks cleanly without silent truncation.
+    - Unrelated screen activity OUTSIDE canvas_bounds never counts as canvas_changed=True.
+    - Partial drawing (e.g. only 1 top triangle drawn while other components remain) sets
+      action_ok=True, subtask_verified=True, objective_complete=False, listing missing_components.
+    - Partial spatial ink coverage flags partial_ink_detected=True.
+    - Unfamiliar multi-step non-Paint task tracks completion_criterion & required_components
+      separating action_ok, subtask_verified, and objective_complete (with visual decider check).
+    """
+    from io import BytesIO
+    from types import SimpleNamespace
+    from PIL import Image, ImageDraw
+
+    def render_canvas(w=1280, h=720, rects=(), lines_draw=()) -> bytes:
+        im = Image.new("RGB", (w, h), (255, 255, 255))
+        d = ImageDraw.Draw(im)
+        for box, col in rects:
+            d.rectangle(box, fill=col)
+        for seg, col in lines_draw:
+            d.line(seg, fill=col, width=4)
+        buf = BytesIO()
+        im.save(buf, "JPEG", quality=88)
+        return buf.getvalue()
+
+    async def run():
+        # 1. Unrelated screen change OUTSIDE canvas_bounds must NOT count as canvas_changed!
+        s1, a1 = windows_agent()
+        blank = render_canvas()
+        # Toast notification in top-right outside canvas [150, 200, 850, 850]
+        toast_only = render_canvas(rects=[((1120, 20, 1260, 95), (20, 20, 20))])
+        s1.ring.push(Frame(blank, 1280, 720, 1.0, seq=2, changed=True))
+        async def act_toast(lines):
+            s1.ring.push(Frame(toast_only, 1280, 720, s1.clock.now() + 0.01, seq=s1.ring.seq + 1, changed=True))
+            return [ln + " (ok)" for ln in lines]
+        s1.live_act.side_effect = act_toast
+        r_out = await a1.tool_draw_strokes(
+            strokes=[[[350, 350], [650, 350], [650, 650]]],
+            canvas_bounds=[150, 200, 850, 850],
+        )
+        assert r_out["action_ok"] is True
+        assert r_out["canvas_changed"] is False
+        assert r_out["subtask_verified"] is False
+        assert r_out["objective_complete"] is False
+
+        # 2. Multi-part drawing > 12 segments (20 segments) executes ALL segments without truncation,
+        #    and partial execution (only top roof triangle) NEVER reports objective_complete=True!
+        s2, a2 = windows_agent()
+        s2.ring.push(Frame(blank, 1280, 720, 1.0, seq=2, changed=True))
+        await a2.tool_manage_plan(
+            action="start",
+            goal="Draw a complete multi-part house diagram on the canvas",
+            required_components=["roof", "walls", "door", "windows"],
+            completion_criterion="Canvas visibly contains roof, walls, door, and windows together.",
+        )
+        # Step A: draw ONLY the roof triangle near top of canvas -> action succeeds, objective NOT complete!
+        roof_only = render_canvas(lines_draw=[(((450, 200), (640, 130)), (10, 10, 10)), (((640, 130), (830, 200)), (10, 10, 10)), (((830, 200), (450, 200)), (10, 10, 10))])
+        async def act_roof(lines):
+            s2.ring.push(Frame(roof_only, 1280, 720, s2.clock.now() + 0.01, seq=s2.ring.seq + 1, changed=True))
+            return [ln + " (ok)" for ln in lines]
+        s2.live_act.side_effect = act_roof
+        r_roof = await a2.tool_draw_strokes(
+            strokes=[[[350, 280], [500, 180], [650, 280], [350, 280]]],
+            canvas_bounds=[150, 160, 850, 880],
+            component="roof",
+        )
+        assert r_roof["action_ok"] is True and r_roof["canvas_changed"] is True and r_roof["subtask_verified"] is True
+        assert r_roof["objective_complete"] is False
+        assert set(r_roof["missing_components"]) == {"walls", "door", "windows"}
+
+        # Step B: draw >12 segments (16 segments across walls, door, two windows) in ONE call -> zero truncation!
+        full_scene = render_canvas(
+            lines_draw=[
+                (((450, 200), (640, 130)), (10, 10, 10)),
+                (((640, 130), (830, 200)), (10, 10, 10)),
+                (((450, 200), (830, 200)), (10, 10, 10)),
+                (((470, 200), (470, 520)), (10, 10, 10)),
+                (((470, 520), (810, 520)), (10, 10, 10)),
+                (((810, 520), (810, 200)), (10, 10, 10)),
+                (((600, 520), (600, 390)), (10, 10, 10)),
+                (((600, 390), (680, 390)), (10, 10, 10)),
+                (((680, 390), (680, 520)), (10, 10, 10)),
+            ],
+            rects=[((500, 260, 570, 330), (25, 25, 25)), ((710, 260, 780, 330), (25, 25, 25))],
+        )
+        drawn_drags: list[str] = []
+        async def act_full(lines):
+            drawn_drags.extend(lines)
+            s2.ring.push(Frame(full_scene, 1280, 720, s2.clock.now() + 0.01, seq=s2.ring.seq + 1, changed=True))
+            return [ln + " (ok)" for ln in lines]
+        s2.live_act.side_effect = act_full
+        many_strokes = [
+            [[360, 280], [360, 720], [640, 720], [640, 280], [360, 280]],  # 4 segs (walls)
+            [[470, 720], [470, 540], [530, 540], [530, 720]],              # 3 segs (door)
+            [[390, 360], [450, 360], [450, 460], [390, 460], [390, 360]],  # 4 segs (window 1)
+            [[550, 360], [610, 360], [610, 460], [550, 460], [550, 360]],  # 4 segs (window 2)
+            [[420, 360], [420, 460]],                                      # 1 seg  (pane)
+        ]  # Total = 16 segments (> ACT_LINE_LIMIT=12!)
+        r_rest = await a2.tool_draw_strokes(
+            strokes=many_strokes,
+            canvas_bounds=[150, 160, 850, 880],
+            component="walls",
+        )
+        assert r_rest["ok"] is True and r_rest["requested_segments"] == 16 and r_rest["strokes_drawn"] == 16
+        assert r_rest["truncated"] is False and len(drawn_drags) == 16
+        assert r_rest["objective_complete"] is False  # door & windows still unverified in plan!
+
+        # Mark remaining components verified and verify objective with visual decider!
+        class FakeDecider:
+            def __init__(self, prob):
+                self.prob = prob
+            async def decide(self, qs, images=None):
+                return [SimpleNamespace(probability=self.prob)]
+
+        a2.decider = FakeDecider(0.95)
+        await a2.tool_manage_plan(action="complete", verified_component="door")
+        r_still = await a2.tool_manage_plan(action="verify_objective")
+        assert r_still["objective_complete"] is False and r_still["missing_components"] == ["windows"]
+
+        r_done = await a2.tool_manage_plan(
+            action="verify_objective",
+            verified_component="windows",
+            visual_question="Does the canvas show roof, walls, door, and windows?",
+        )
+        assert r_done["objective_complete"] is True and r_done["visual_verified"] is True
+
+        # 3. Spatial partial-ink detection: strokes spanned y=220..780 but ink appeared only in top 80px slice!
+        s3, a3 = windows_agent()
+        s3.ring.push(Frame(blank, 1280, 720, 1.0, seq=2, changed=True))
+        tiny_top_ink = render_canvas(lines_draw=[(((500, 165), (600, 195)), (10, 10, 10))])
+        async def act_tiny(lines):
+            s3.ring.push(Frame(tiny_top_ink, 1280, 720, s3.clock.now() + 0.01, seq=s3.ring.seq + 1, changed=True))
+            return [ln + " (ok)" for ln in lines]
+        s3.live_act.side_effect = act_tiny
+        r_partial = await a3.tool_draw_strokes(
+            strokes=[[[350, 220], [650, 220], [650, 780], [350, 780]]],
+            canvas_bounds=[150, 160, 850, 880],
+        )
+        assert r_partial["action_ok"] is True and r_partial["partial_ink_detected"] is True
+        assert r_partial["subtask_verified"] is False and r_partial["objective_complete"] is False
+
+        # 4. General non-Paint unfamiliar multi-step task: distinguishes action_ok, subtask_verified, objective_complete
+        s4, a4 = windows_agent()
+        s4.state = {"frontmost_app": "Obsidian — Release Dashboard"}
+        await a4.tool_manage_plan(
+            action="start",
+            goal="Configure export workflow in Obsidian",
+            milestones=["Open export settings", "Select Markdown format", "Verify output folder"],
+            required_components=["format_selected", "folder_verified"],
+            completion_criterion="Export dialog shows Markdown selected and valid destination path.",
+        )
+        r_m0 = await a4.tool_manage_plan(action="complete", index=0, evidence="Export settings visible")
+        assert r_m0["action_ok"] and r_m0["subtask_verified"] and not r_m0["objective_complete"]
+        a4.decider = FakeDecider(0.15)  # visual check says NOT complete yet
+        r_v_no = await a4.tool_manage_plan(
+            action="verify_objective",
+            visual_question="Are both Markdown format and output folder visibly configured?",
+        )
+        assert r_v_no["objective_complete"] is False and r_v_no["visual_verified"] is False
+
+    asyncio.run(run())
+
+
+def test_voice_controlled_end_session_teardown_idempotency_and_scope():
+    """Regression suite for voice-controlled session end (`end_session`):
+    - Ends Flare's active voice session promptly without quitting the desktop app.
+    - Cancels in-flight session-bound tools, stops continuous scroll, flushes active
+      speech, clears overlay notes, closes provider backend (preventing reconnects),
+      and emits clean `live.state(on=False)` with no error.
+    - Refuses any late tool calls, late audio/transcript output, or queued mic PCM
+      after session end (zero late actions execute).
+    - Idempotent on repeated `end_session` calls.
+    - Distinct from action-only stop (`stop`/`bas`), closing another app, or ending
+      a call (all of which leave the voice session alive).
+    - Leaves session ready to start a fresh voice session afterwards.
+    """
+    import time
+    from freefall.live.agent import TOOLS, SESSION_ENDED
+    from freefall.live.base import LiveEvent
+
+    assert any(t.name == "end_session" for t in TOOLS)
+
+    async def run():
+        # 1. Active speech + ongoing action + continuous scroll + overlay note -> end_session cleans everything!
+        s, a = windows_agent()
+        s.ring.push(Frame(b"f0", 1280, 720, 1.0, seq=2, changed=True))
+        s.auto_scrolling = True
+        a.speak = True
+        a.playing_until = s.clock.now() + 5.0
+        a.agent_text = "I was still talking..."
+
+        emitted: list[tuple[str, dict]] = []
+        emitted_media: list[tuple[int, bytes]] = []
+        stopped_flags: list[bool] = []
+        live_stop_calls: list[dict] = []
+        backend_closed = False
+        tool_replies: list[tuple[str, str, dict]] = []
+
+        async def cap_emit(kind, **kw):
+            emitted.append((kind, kw))
+        async def cap_media(ch, data):
+            emitted_media.append((ch, data))
+        async def cap_stop(notify=True):
+            stopped_flags.append(notify)
+            s.auto_scrolling = False
+        async def cap_stop_scroll():
+            s.auto_scrolling = False
+        async def cap_live_stop(notify=True, *, disconnected=False):
+            live_stop_calls.append({"notify": notify, "disconnected": disconnected})
+            await a.close()
+            if notify:
+                await cap_emit("live.state", on=False, provider="fake-live")
+        async def cap_backend_close():
+            nonlocal backend_closed
+            backend_closed = True
+        async def cap_send_tool_result(cid, name, res):
+            tool_replies.append((cid, name, res))
+
+        s.emit = cap_emit
+        s.emit_media = cap_media
+        s.stop = cap_stop
+        s.stop_auto_scroll = cap_stop_scroll
+        s.live_stop = cap_live_stop
+        a.backend.close = cap_backend_close
+        a.backend.send_tool_result = cap_send_tool_result
+        del a._reply  # exercise the real LiveAgent._reply -> backend.send_tool_result path!
+
+        # Place an active note and spawn a long-running in-flight tool task
+        await a.tool_show_note(action="show", id="n1", title="Tip", text="Sample note")
+        assert len(a.ctx.active_notes) == 1
+        in_flight_cancelled = False
+        async def slow_action():
+            nonlocal in_flight_cancelled
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                in_flight_cancelled = True
+                raise
+        slow_task = asyncio.create_task(slow_action())
+        a.tasks.add(slow_task)
+        a._tool_tasks["call_inflight"] = slow_task
+
+        # Execute end_session through the real _on_event("tool_call") dispatch path!
+        t0 = time.perf_counter()
+        await a._on_event(
+            LiveEvent(
+                kind="tool_call",
+                call_id="call_end_1",
+                name="end_session",
+                args={"reason": "user asked Flare to stop listening (ab session band karo)"},
+            )
+        )
+        # Wait for the spawned end_session tool task to complete
+        await asyncio.gather(*list(a.tasks), return_exceptions=True)
+        end_ms = (time.perf_counter() - t0) * 1000.0
+        assert end_ms < 250.0, f"end_session took too long: {end_ms:.1f}ms"
+
+        assert a.closed is True and a._ending_session is True
+        assert backend_closed is True
+        assert in_flight_cancelled is True
+        assert s.auto_scrolling is False
+        assert len(a.ctx.active_notes) == 0
+        assert len(live_stop_calls) == 1 and live_stop_calls[0] == {"notify": True, "disconnected": False}
+        assert any(k == "live.state" and d.get("on") is False and "error" not in d for k, d in emitted)
+        assert any(k == "live.activity" and d.get("who") == "agent" and d.get("interrupted") is True for k, d in emitted)
+        assert any(k == "ink.draw" and d.get("shape") == "clear" for k, d in emitted)
+        assert any(cid == "call_end_1" and res.get("session_ended") and res.get("app_running") for cid, _, res in tool_replies)
+
+        # 2. Late tool call after session end MUST be refused immediately (zero late actions execute!)
+        s.live_act.reset_mock()
+        await a._on_event(LiveEvent(kind="tool_call", call_id="call_late_click", name="click", args={"target": "Send"}))
+        assert s.live_act.call_count == 0
+        assert any(
+            cid == "call_late_click" and res.get("ok") is False and res.get("session_ended") is True and res.get("error") == SESSION_ENDED
+            for cid, _, res in tool_replies
+        )
+
+        # 3. Late audio_out, transcript_out, turn_complete, and feed_audio are cleanly dropped!
+        media_before = len(emitted_media)
+        a.feed_audio(b"\x01\x02" * 160)
+        assert a.audio_q.empty()
+        await a._on_event(LiveEvent(kind="audio_out", audio=b"\x03\x04" * 160))
+        await a._on_event(LiveEvent(kind="transcript_out", text="late speech"))
+        await a._on_event(LiveEvent(kind="turn_complete"))
+        assert len(emitted_media) == media_before
+        assert a.agent_text == ""
+
+        # 4. Repeated end_session request is idempotent and does NOT trigger a second live_stop!
+        await a._on_event(LiveEvent(kind="tool_call", call_id="call_end_2", name="end_session", args={}))
+        assert len(live_stop_calls) == 1
+        assert any(cid == "call_end_2" and res.get("ok") is True and res.get("already_ended") is True for cid, _, res in tool_replies)
+
+        # 5. Distinct from action-only stop ("stop"/"bas") and closing another app:
+        #    neither ends Flare's voice session!
+        s2, a2 = windows_agent()
+        s2.ring.push(Frame(b"f0", 1280, 720, 1.0, seq=2, changed=True))
+        s2_live_stops = 0
+        async def s2_live_stop(notify=True, *, disconnected=False):
+            nonlocal s2_live_stops
+            s2_live_stops += 1
+        async def s2_stop(notify=True):
+            s2.auto_scrolling = False
+        s2.live_stop = s2_live_stop
+        s2.stop = s2_stop
+        s2.auto_scrolling = True
+        await a2._on_event(LiveEvent(kind="transcript_in", text="bas", final=True))
+        assert a2.closed is False and a2._ending_session is False and s2_live_stops == 0
+
+        # Closing another app window (e.g. Chrome) keeps Flare's voice session alive!
+        async def act_close_chrome(lines):
+            s2.ring.push(Frame(b"f1", 1280, 720, s2.clock.now() + 0.01, seq=3, changed=True))
+            return [lines[0] + " (ok)"]
+        s2.live_act.side_effect = act_close_chrome
+        r_close = await a2.tool_manage_window(action="close", target="Chrome")
+        assert r_close["ok"] is True
+        assert a2.closed is False and a2._ending_session is False and s2_live_stops == 0
+
+    asyncio.run(run())
+
+
+
+
 
 
 

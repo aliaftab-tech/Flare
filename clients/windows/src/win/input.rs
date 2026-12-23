@@ -365,6 +365,9 @@ fn execute_ghost_pointer(
                         }
                         std::thread::sleep(Duration::from_millis(8));
                     }
+                    // Brief endpoint settle (~12ms) so WinUI3 Paint & web canvases
+                    // commit the final drag coordinate before MouseUp lands.
+                    std::thread::sleep(Duration::from_millis(12));
                 } else {
                     let rec = mouse_move_record(x, y, screen)?;
                     if send(&[rec]) == 0 {

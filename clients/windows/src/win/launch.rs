@@ -384,42 +384,83 @@ fn apply_volume_control(action: &str, amount: i32) -> Result<String, String> {
     }
 }
 
+/// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` so
+/// Windows command-line quote stripping NEVER corrupts inline scripts.
+fn encode_powershell_utf16le_b64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Verified Windows display brightness adjustment via WMI (`WmiMonitorBrightness`).
-/// Reads current level, applies clamped adjustment (5..100 so screen never blacks out),
-/// reads back resulting brightness, and returns an explicit `brightness_unavailable`
-/// error when the connected display does not expose a controllable brightness interface.
+/// Uses UTF-16LE `-EncodedCommand` (immune to Windows `-Command` quote stripping!),
+/// reads current level, applies clamped adjustment (5..100 so screen never blacks out),
+/// reads back resulting brightness, and distinguishes genuine `brightness_unavailable`
+/// (display exposes no WMI brightness interface) from runtime execution errors.
 fn apply_brightness_control(action: &str, amount: i32) -> Result<String, String> {
     let ps = r#"
-$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
-$c = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $m -or -not $c) { Write-Output "UNAVAILABLE"; exit 0 }
-$prev = [int]$m.CurrentBrightness
-$act = $env:FREEFALL_SYS_ACT
-$amt = [int]$env:FREEFALL_SYS_AMT
-if ($act -eq "get") { Write-Output "OK:$prev:$prev"; exit 0 }
-elseif ($act -eq "set") { $next = [Math]::Max(5, [Math]::Min(100, $amt)) }
-elseif ($act -eq "increase") { $next = [Math]::Max(5, [Math]::Min(100, $prev + [Math]::Max(1, $amt))) }
-elseif ($act -eq "decrease") { $next = [Math]::Max(5, [Math]::Min(100, $prev - [Math]::Max(1, $amt))) }
-else { $next = $prev }
-$c | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{ Brightness = [byte]$next; Timeout = 1 } | Out-Null
-Start-Sleep -Milliseconds 80
-$m2 = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
-$now = if ($m2) { [int]$m2.CurrentBrightness } else { $next }
-Write-Output "OK:$prev:$now"
+$ErrorActionPreference = 'Stop'
+try {
+    $m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
+    $c = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $m -or -not $c) { Write-Output 'UNAVAILABLE'; exit 0 }
+    $prev = [int]$m.CurrentBrightness
+    $act = $env:FREEFALL_SYS_ACT
+    $amt = [int]$env:FREEFALL_SYS_AMT
+    if ($act -eq 'get') { Write-Output ('OK:' + $prev + ':' + $prev); exit 0 }
+    elseif ($act -eq 'set') { $next = [Math]::Max(5, [Math]::Min(100, $amt)) }
+    elseif ($act -eq 'increase') { $next = [Math]::Max(5, [Math]::Min(100, $prev + [Math]::Max(1, $amt))) }
+    elseif ($act -eq 'decrease') { $next = [Math]::Max(5, [Math]::Min(100, $prev - [Math]::Max(1, $amt))) }
+    else { $next = $prev }
+    $c | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{ Brightness = [byte]$next; Timeout = 1 } | Out-Null
+    Start-Sleep -Milliseconds 100
+    $m2 = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
+    $now = if ($m2) { [int]$m2.CurrentBrightness } else { $next }
+    Write-Output ('OK:' + $prev + ':' + $now)
+} catch {
+    Write-Output ('ERR:' + $_.Exception.Message)
+}
 "#;
+    let encoded = encode_powershell_utf16le_b64(ps);
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .env("FREEFALL_SYS_ACT", action)
         .env("FREEFALL_SYS_AMT", amount.to_string())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("brightness: Windows query failed: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if stdout == "UNAVAILABLE" || stdout.is_empty() {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if stdout == "UNAVAILABLE" {
         return Err(
             "brightness_unavailable: this display does not expose a controllable Windows WMI brightness interface."
                 .into(),
         );
+    }
+    if let Some(err_msg) = stdout.strip_prefix("ERR:") {
+        return Err(format!("brightness_error: {}", err_msg.trim()));
     }
     if let Some(rest) = stdout.strip_prefix("OK:") {
         let mut parts = rest.split(':');
@@ -428,7 +469,9 @@ Write-Output "OK:$prev:$now"
         let delta = now - prev;
         return Ok(format!("brightness: prev={prev} now={now} delta={delta:+}"));
     }
-    Err(format!("brightness: unexpected response ({stdout})"))
+    Err(format!(
+        "brightness_error: unexpected response (stdout='{stdout}', stderr='{stderr}')"
+    ))
 }
 
 fn adjust_brightness(delta: i32) -> Result<String, String> {
@@ -1290,5 +1333,45 @@ mod tests {
         assert_eq!(score_taskbar_label("WhatsApp", "WhatsApp - 1 running window"), 2);
         assert_eq!(score_taskbar_label("WhatsApp", "Visual Studio Code"), 0);
         assert!(score_taskbar_label("WhatsApp", "WhatsApp") > score_taskbar_label("WhatsApp", "My WhatsApp Backup"));
+    }
+
+    #[test]
+    fn encodes_powershell_utf16le_base64_without_quote_corruption() {
+        // "Write-Output 'OK'" in UTF-16LE base64
+        let enc = encode_powershell_utf16le_b64("OK");
+        assert_eq!(enc, "TwBLAA==");
+        let enc2 = encode_powershell_utf16le_b64("A");
+        assert_eq!(enc2, "QQA=");
+        let enc3 = encode_powershell_utf16le_b64("abc");
+        assert_eq!(enc3, "YQBiAGMA");
+    }
+
+    #[test]
+    #[ignore = "mutates and restores real Windows display brightness on local laptop"]
+    fn live_brightness_read_decrease_and_restore() {
+        let before = open_target("__sys_brightness__ get").expect("WMI brightness get must succeed on this laptop");
+        println!("LIVE_BRIGHTNESS_BEFORE: {before}");
+        let orig: i32 = before
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("now=").and_then(|v| v.parse().ok()))
+            .expect("must parse now=<N>");
+        let action = if orig >= 20 { "decrease" } else { "increase" };
+        let changed = open_target(&format!("__sys_brightness__ {action} 10"))
+            .expect("WMI brightness change must succeed");
+        println!("LIVE_BRIGHTNESS_CHANGED: {changed}");
+        let mid: i32 = changed
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("now=").and_then(|v| v.parse().ok()))
+            .expect("must parse mid now=<N>");
+        assert_ne!(mid, orig, "real display brightness must actually change");
+
+        let restored = open_target(&format!("__sys_brightness__ set {orig}"))
+            .expect("WMI brightness restore must succeed");
+        println!("LIVE_BRIGHTNESS_RESTORED: {restored}");
+        let end: i32 = restored
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("now=").and_then(|v| v.parse().ok()))
+            .expect("must parse restored now=<N>");
+        assert_eq!(end, orig, "real display brightness must restore to original value");
     }
 }
