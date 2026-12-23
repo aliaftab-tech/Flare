@@ -16,8 +16,10 @@ use freefall_client_core::lines::Button;
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
@@ -70,7 +72,9 @@ impl Drop for CursorRestoreGuard {
             && let Some(pt) = self.saved
         {
             if self.wait_before_restore {
-                std::thread::sleep(Duration::from_millis(4));
+                // Allow a full compositor frame (~12ms) for Electron/WinUI3/Quick Settings
+                // to process MouseUp at the target before restoring the physical cursor.
+                std::thread::sleep(Duration::from_millis(12));
             }
             if let Ok(restore) = mouse_move_record(pt.x as f64, pt.y as f64, self.screen) {
                 let _ = send(&[restore]);
@@ -204,16 +208,94 @@ fn button_flags(button: Button, down: bool) -> u32 {
     }
 }
 
+/// Read-only check: returns true when `pid` runs with elevated (Administrator)
+/// privileges while Flare itself is non-elevated (UIPI will silently drop SendInput).
+/// Never attempts to bypass OS security — only allows honest limitation reporting.
+fn is_process_elevated(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: read-only process/token query with immediate CloseHandle cleanup.
+    unsafe {
+        let proc_h = if pid == std::process::id() {
+            GetCurrentProcess()
+        } else {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?
+        };
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        let opened = OpenProcessToken(proc_h, TOKEN_QUERY, &mut token).is_ok();
+        if pid != std::process::id() {
+            let _ = CloseHandle(proc_h);
+        }
+        if !opened {
+            // Access denied on a higher-privilege/protected process usually means elevated/PPL.
+            return Some(true);
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok.then_some(elev.TokenIsElevated != 0)
+    }
+}
+
+fn is_point_protected_uipi(x: f64, y: f64) -> bool {
+    let self_elevated = is_process_elevated(std::process::id()).unwrap_or(false);
+    if self_elevated {
+        return false;
+    }
+    let pt = POINT {
+        x: x.round() as i32,
+        y: y.round() as i32,
+    };
+    // SAFETY: plain read of window under screen point.
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    is_process_elevated(pid).unwrap_or(false)
+}
+
+/// Pure policy check: explicit pointer-only moves (e.g. parking the cursor aside
+/// during video playback) MUST NOT snap the physical cursor back to its old position.
+pub fn should_restore_cursor(events: &[PlannedEvent], held: &Held) -> bool {
+    if held.names().iter().any(|n| n.starts_with("mouse")) {
+        return false;
+    }
+    let has_pointer_action = events.iter().any(|e| {
+        matches!(
+            e,
+            PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. } | PlannedEvent::Scroll { .. }
+        )
+    });
+    has_pointer_action
+}
+
 /// Execute pointer events in Drive mode via Flare's independent Ghost Cursor +
 /// atomic `SendInput` (move -> click/scroll/drag -> instant restore to the user's
-/// physical cursor position).
+/// physical cursor position, EXCEPT for pure pointer moves where the user explicitly
+/// asked to move/park the cursor aside).
 ///
 /// Why this works everywhere (Chrome, Edge, YouTube, WhatsApp, Electron, Taskbar,
 /// Start Menu, games) while keeping the user's own mouse cursor in place:
 /// - Visually, ONLY Flare's Ghost Cursor glides across the screen.
 /// - Hardware-wise, `SendInput` delivers genuine OS input (unlike `PostMessageW`
 ///   which Chromium/Electron/UWP silently drop), then restores the user's physical
-///   cursor to its exact saved `(x, y)` within milliseconds — tagged with `EXTRA_INFO`
+///   cursor to its exact saved `(x, y)` after clicks/scrolls — tagged with `EXTRA_INFO`
 ///   so our own input monitor ignores it.
 fn execute_ghost_pointer(
     events: &[PlannedEvent],
@@ -228,22 +310,37 @@ fn execute_ghost_pointer(
         _ => None,
     });
 
+    // Read-only UIPI check before clicking: if the target belongs to an elevated
+    // Windows dialog (e.g. UAC/Admin installer), report the limitation honestly
+    // instead of gliding there and pretending a silently dropped click succeeded.
+    if has_click
+        && let Some((tx, ty)) = first_move
+        && is_point_protected_uipi(tx, ty)
+    {
+        return Err(
+            "protected_uipi_window: this Windows dialog runs with administrator privileges that Flare cannot click."
+                .into(),
+        );
+    }
+
     // 1. Visually glide Flare's Ghost Cursor to the target BEFORE clicking.
     if let Some((tx, ty)) = first_move {
         glide_ghost_to(tx, ty, has_click)?;
     }
 
     // 2. Save the user's physical cursor position in a fail-safe RAII guard so it
-    // is ALWAYS restored immediately after — even if any SendInput call returns an error.
+    // is restored after clicks/scrolls — but NEVER restored after an explicit pure
+    // `move` (e.g. parking the cursor aside while watching a video)!
     let mut saved = POINT::default();
     // SAFETY: GetCursorPos reads current physical cursor coordinates.
     let saved_opt = unsafe { GetCursorPos(&mut saved) }.ok().map(|_| saved);
+    let restore_after = should_restore_cursor(events, held);
     let mut restore_guard = CursorRestoreGuard {
         saved: saved_opt,
         screen,
         moved: false,
         wait_before_restore: has_click,
-        armed: true,
+        armed: restore_after,
     };
 
     let mut cur_x = first_move.map(|(x, _)| x).unwrap_or(saved.x as f64);
@@ -273,9 +370,10 @@ fn execute_ghost_pointer(
                     if send(&[rec]) == 0 {
                         return Err("input: Windows blocked mouse move".into());
                     }
-                    // Brief hover settle so Chromium/Electron/Win32 updates hit-test before click.
+                    // Hover settle (~12ms) so Chromium/Electron/WinUI3/Quick Settings
+                    // reliably update pointer hit-testing before MouseDown lands.
                     if has_click {
-                        std::thread::sleep(Duration::from_millis(4));
+                        std::thread::sleep(Duration::from_millis(12));
                     }
                 }
                 cur_x = x;
@@ -298,9 +396,9 @@ fn execute_ghost_pointer(
                     return Err("input: Windows blocked mouse down".into());
                 }
                 held.apply(ev);
-                // Short hardware press duration so Win32/Chromium/Electron reliably
-                // fire click handlers before MouseUp and cursor restore.
-                std::thread::sleep(Duration::from_millis(6));
+                // Reliable hardware press dwell (~18ms > 1 60Hz frame) so WinUI3/WhatsApp/
+                // Electron/Quick Settings never drop fast clicks as hover-only motion!
+                std::thread::sleep(Duration::from_millis(18));
             }
             PlannedEvent::MouseUp { button } => {
                 let rec = Record::Mouse {
@@ -705,4 +803,32 @@ pub fn scroll_wheel_smooth(delta: i32) -> bool {
     let window = unsafe { WindowFromPoint(point) };
     owned_by(window, binding) && post(window, background::WM_MOUSEWHEEL,
         ((delta as u16) as usize) << 16, background::point_lparam(point.x, point.y)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_pointer_move_does_not_snap_cursor_back_while_click_and_scroll_do() {
+        let held = Held::default();
+        let pure_move = vec![PlannedEvent::MouseMove { x: 40.0, y: 300.0 }];
+        assert!(
+            !should_restore_cursor(&pure_move, &held),
+            "explicit pointer move / cursor park must leave physical cursor at destination"
+        );
+
+        let click = vec![
+            PlannedEvent::MouseMove { x: 400.0, y: 300.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert!(should_restore_cursor(&click, &held), "clicks should still restore user's physical cursor");
+
+        let scroll = vec![
+            PlannedEvent::MouseMove { x: 400.0, y: 300.0 },
+            PlannedEvent::Scroll { dx: 0, dy: -3 },
+        ];
+        assert!(should_restore_cursor(&scroll, &held), "scrolls should still restore user's physical cursor");
+    }
 }

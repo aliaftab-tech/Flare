@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_NamePropertyId,
@@ -294,18 +296,147 @@ fn known_folder(key: &str) -> Option<PathBuf> {
     p.is_dir().then_some(p)
 }
 
-fn adjust_brightness(delta: i32) -> Result<String, String> {
-    let script = format!(
-        "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1; \
-         $c = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1; \
-         if ($m -and $c) {{ $next = [Math]::Max(5, [Math]::Min(100, [int]$m.CurrentBrightness + ({delta}))); $c | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{ Brightness = [byte]$next; Timeout = 1 }} | Out-Null }}"
-    );
-    Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+/// Pure bounded level calculation for volume (0..100) and brightness (5..100).
+/// Never unexpectedly mutes volume on an ordinary decrease unless already <= min,
+/// and never blacks out display brightness below `min_val`.
+fn compute_target_level(current: i32, action: &str, amount: i32, min_val: i32, max_val: i32) -> i32 {
+    match action {
+        "get" => current.clamp(min_val, max_val),
+        "set" => amount.clamp(min_val, max_val),
+        "increase" => (current + amount.max(1)).clamp(min_val, max_val),
+        "decrease" => {
+            let step = amount.max(1);
+            let next = current - step;
+            // Avoid unexpectedly muting volume all the way to 0 on an ordinary relative decrease
+            // when current > 5 (floor at 2% unless explicitly set to 0 or already tiny).
+            if min_val == 0 && current > 5 && next <= 0 {
+                2
+            } else {
+                next.clamp(min_val, max_val)
+            }
+        }
+        _ => current.clamp(min_val, max_val),
+    }
+}
+
+/// Parse `__sys_volume__ <get|increase|decrease|set> [N]` or `__sys_brightness__ ...`.
+fn parse_system_directive(raw: &str) -> Option<(&str, &str, i32)> {
+    let (target, rest) = if let Some(r) = raw.strip_prefix("__sys_volume__") {
+        ("volume", r.trim())
+    } else if let Some(r) = raw.strip_prefix("__sys_brightness__") {
+        ("brightness", r.trim())
+    } else {
+        return None;
+    };
+    let mut parts = rest.split_whitespace();
+    let action = parts.next().unwrap_or("get");
+    if !matches!(action, "get" | "increase" | "decrease" | "set") {
+        return None;
+    }
+    let default_amt = if target == "volume" { 12 } else { 15 };
+    let amt = parts
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(default_amt);
+    Some((target, action, amt))
+}
+
+/// Native Windows Core Audio (`IAudioEndpointVolume`) master volume read/adjust/verify
+/// (~2ms, zero external processes, exact readback verification).
+fn apply_volume_control(action: &str, amount: i32) -> Result<String, String> {
+    // SAFETY: COM MTA is initialized by win::init; interfaces are valid COM objects.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .map_err(|e| format!("volume: audio enumerator unavailable: {e}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| format!("volume: no default audio output device: {e}"))?;
+        let endpoint: IAudioEndpointVolume = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("volume: endpoint volume interface unavailable: {e}"))?;
+
+        let cur_scalar = endpoint
+            .GetMasterVolumeLevelScalar()
+            .map_err(|e| format!("volume: cannot read master volume: {e}"))?;
+        let prev = (cur_scalar * 100.0).round() as i32;
+        let muted = endpoint.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+
+        if action == "get" {
+            return Ok(format!("volume: prev={prev} now={prev} delta=0 muted={muted}"));
+        }
+
+        let target = compute_target_level(prev, action, amount, 0, 100);
+        if muted && (action == "increase" || (action == "set" && target > 0)) {
+            let _ = endpoint.SetMute(false, std::ptr::null());
+        }
+        let target_scalar = (target as f32 / 100.0).clamp(0.0, 1.0);
+        endpoint
+            .SetMasterVolumeLevelScalar(target_scalar, std::ptr::null())
+            .map_err(|e| format!("volume: failed to set master volume: {e}"))?;
+
+        let verified_scalar = endpoint
+            .GetMasterVolumeLevelScalar()
+            .unwrap_or(target_scalar);
+        let now = (verified_scalar * 100.0).round() as i32;
+        let now_muted = endpoint.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        let delta = now - prev;
+        Ok(format!("volume: prev={prev} now={now} delta={delta:+} muted={now_muted}"))
+    }
+}
+
+/// Verified Windows display brightness adjustment via WMI (`WmiMonitorBrightness`).
+/// Reads current level, applies clamped adjustment (5..100 so screen never blacks out),
+/// reads back resulting brightness, and returns an explicit `brightness_unavailable`
+/// error when the connected display does not expose a controllable brightness interface.
+fn apply_brightness_control(action: &str, amount: i32) -> Result<String, String> {
+    let ps = r#"
+$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
+$c = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $m -or -not $c) { Write-Output "UNAVAILABLE"; exit 0 }
+$prev = [int]$m.CurrentBrightness
+$act = $env:FREEFALL_SYS_ACT
+$amt = [int]$env:FREEFALL_SYS_AMT
+if ($act -eq "get") { Write-Output "OK:$prev:$prev"; exit 0 }
+elseif ($act -eq "set") { $next = [Math]::Max(5, [Math]::Min(100, $amt)) }
+elseif ($act -eq "increase") { $next = [Math]::Max(5, [Math]::Min(100, $prev + [Math]::Max(1, $amt))) }
+elseif ($act -eq "decrease") { $next = [Math]::Max(5, [Math]::Min(100, $prev - [Math]::Max(1, $amt))) }
+else { $next = $prev }
+$c | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{ Brightness = [byte]$next; Timeout = 1 } | Out-Null
+Start-Sleep -Milliseconds 80
+$m2 = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
+$now = if ($m2) { [int]$m2.CurrentBrightness } else { $next }
+Write-Output "OK:$prev:$now"
+"#;
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .env("FREEFALL_SYS_ACT", action)
+        .env("FREEFALL_SYS_AMT", amount.to_string())
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| if delta >= 0 { "Brightness Up".to_string() } else { "Brightness Down".to_string() })
-        .map_err(|e| format!("open: brightness adjust failed: {e}"))
+        .output()
+        .map_err(|e| format!("brightness: Windows query failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout == "UNAVAILABLE" || stdout.is_empty() {
+        return Err(
+            "brightness_unavailable: this display does not expose a controllable Windows WMI brightness interface."
+                .into(),
+        );
+    }
+    if let Some(rest) = stdout.strip_prefix("OK:") {
+        let mut parts = rest.split(':');
+        let prev = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+        let now = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(prev);
+        let delta = now - prev;
+        return Ok(format!("brightness: prev={prev} now={now} delta={delta:+}"));
+    }
+    Err(format!("brightness: unexpected response ({stdout})"))
+}
+
+fn adjust_brightness(delta: i32) -> Result<String, String> {
+    if delta >= 0 {
+        apply_brightness_control("increase", delta)
+    } else {
+        apply_brightness_control("decrease", -delta)
+    }
 }
 
 fn is_window_maximized_or_filling_workarea(hwnd: windows::Win32::Foundation::HWND) -> bool {
@@ -967,8 +1098,15 @@ pub fn open_target(raw_name: &str) -> Result<String, String> {
         return Err("bad_command: invalid open target".into());
     }
 
-    // 0. Generic OS window & browser tab directives — verified postconditions,
-    //    never subject to 5s open dedup!
+    // 0. Generic OS window, browser tab, and system volume/brightness directives —
+    //    verified postconditions, never subject to 5s open dedup!
+    if let Some((target, action, amount)) = parse_system_directive(name) {
+        return match target {
+            "volume" => apply_volume_control(action, amount),
+            "brightness" => apply_brightness_control(action, amount),
+            _ => Err(format!("system: unsupported target \"{target}\"")),
+        };
+    }
     if let Some((action, target)) = parse_window_directive(name) {
         return apply_window_action(action, target);
     }
@@ -1091,6 +1229,21 @@ mod tests {
         assert_eq!(parse_tab_directive("__tab_previous__"), Some("previous"));
         assert_eq!(parse_tab_directive("__tab_reopen__"), Some("reopen"));
         assert_eq!(parse_tab_directive("__tab_bad__"), None);
+
+        assert_eq!(parse_system_directive("__sys_volume__ increase 12"), Some(("volume", "increase", 12)));
+        assert_eq!(parse_system_directive("__sys_volume__ decrease 5"), Some(("volume", "decrease", 5)));
+        assert_eq!(parse_system_directive("__sys_volume__ set 60"), Some(("volume", "set", 60)));
+        assert_eq!(parse_system_directive("__sys_volume__ get"), Some(("volume", "get", 12)));
+        assert_eq!(parse_system_directive("__sys_brightness__ decrease 15"), Some(("brightness", "decrease", 15)));
+        assert_eq!(parse_system_directive("__sys_brightness__ bad"), None);
+
+        // Bounded level computation: never unexpectedly mutes volume or blacks out display
+        assert_eq!(compute_target_level(40, "increase", 12, 0, 100), 52);
+        assert_eq!(compute_target_level(40, "decrease", 5, 0, 100), 35);
+        assert_eq!(compute_target_level(10, "decrease", 15, 0, 100), 2);
+        assert_eq!(compute_target_level(40, "set", 0, 0, 100), 0);
+        assert_eq!(compute_target_level(95, "increase", 15, 0, 100), 100);
+        assert_eq!(compute_target_level(12, "decrease", 20, 5, 100), 5);
     }
 
     #[test]

@@ -195,6 +195,12 @@ fn describe_line(line: &Line) -> Option<String> {
         Line::Open { target } => {
             let t = target.trim().trim_matches('"').trim();
             // Internal OS window/tab directives -> clean human-readable labels (never leak `__win_*` / `__tab_*`!).
+            if t.starts_with("__sys_volume__") {
+                return Some("Adjusting volume...".into());
+            }
+            if t.starts_with("__sys_brightness__") {
+                return Some("Adjusting brightness...".into());
+            }
             if let Some(rest) = t.strip_prefix("__win_minimize__") {
                 let name = rest.trim();
                 return Some(if name.is_empty() {

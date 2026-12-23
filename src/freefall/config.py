@@ -271,6 +271,8 @@ class Config:
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 420  # end-of-speech silence before the live model answers
+    default_volume_step: int = 12  # sensible default percentage step for unspecified volume requests
+    default_brightness_step: int = 15  # sensible default percentage step for unspecified brightness requests
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual

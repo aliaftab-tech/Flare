@@ -76,6 +76,7 @@ class LiveEvent:
     audio: bytes = b""
     active: bool = False
     usage: Usage | None = None
+    alternatives: tuple[str, ...] = ()
 
 
 class LiveBackend(Protocol):

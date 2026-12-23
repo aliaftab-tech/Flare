@@ -177,6 +177,13 @@ export function Overlay() {
       const curY = targetRef.current.y;
       const w = window.innerWidth;
       const h = window.innerHeight;
+      // Preserve explicitly parked cursors near screen margins (e.g. "put the mouse aside"
+      // while watching a video) — never pull an edge-parked cursor back into the center!
+      const alreadyParkedAtEdge =
+        curX <= w * 0.14 || curX >= w * 0.86 || curY <= h * 0.15 || curY >= h * 0.85;
+      if (alreadyParkedAtEdge) {
+        return;
+      }
       const angles = [0.65, 2.35, -0.75, 1.35, 2.75, -2.25, 0.25, 1.95];
       const baseAngle = angles[restStep++ % angles.length] + (Math.random() - 0.5) * 0.45;
       const dist = 75 + Math.random() * 60;

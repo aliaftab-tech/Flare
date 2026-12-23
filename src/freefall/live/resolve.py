@@ -24,6 +24,7 @@ from ..commands import POINTER, Command, parse_line
 from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
+from .speech import phonetic_similarity
 
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 BUTTON_ROLES = {
@@ -223,9 +224,17 @@ INTERACTIVE = (
 )
 
 
+_CLOSE_GLYPHS_RE = re.compile(r"[×✕✖╳✘]")
+_DISMISS_INTENT_WORDS = {"close", "dismiss", "hide"}
+_INSTALL_ACCEPT_WORDS = {
+    "accept", "install", "agree", "allow", "update", "continue", "confirm", "yes", "ok", "next", "upgrade", "buy", "pay",
+}
+
+
 def words(text: str) -> list[str]:
+    norm = _CLOSE_GLYPHS_RE.sub(" close ", (text or "").lower())
     out = []
-    for w in re.findall(r"[a-z0-9]+", text.lower()):
+    for w in re.findall(r"[a-z0-9]+", norm):
         out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
     return out
 
@@ -297,15 +306,29 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
+        # Safety guard for small notification/installer dialogs: never confuse a
+        # "dismiss" / "close" / "×" target with an "Accept", "Install", "Continue", or "OK" button!
+        tw_set = set(target_words)
+        if (tw_set & _DISMISS_INTENT_WORDS) and not (tw_set & _INSTALL_ACCEPT_WORDS) and (cw & _INSTALL_ACCEPT_WORDS):
+            if not (cw & _DISMISS_INTENT_WORDS):
+                return 0.0
+
         def _matches(w: str) -> bool:
             alts = SYNONYMS.get(w)
             pool = ({w} | alts) if alts else {w}
             for p in pool:
-                if p in cw or any(x.startswith(p) or p.startswith(x) for x in cw if len(x) > 2):
+                if p in cw:
                     return True
-                # Phonetic / 1-2 char typo tolerance (e.g. "ehsan" -> "ahsan", "belal" -> "bilal")
+                # Prefix matching requires >= 3 chars on both sides so short 2-letter
+                # UI labels like "To", "On", "In", "No" never falsely match "Today"/"Tools"/"Inbox"!
+                if len(p) >= 3 and any(len(x) >= 3 and (x.startswith(p) or p.startswith(x)) for x in cw):
+                    return True
+                # Generalized phonetic / accent / typo tolerance (e.g. "ehsan" -> "ahsan",
+                # "votsapp" -> "whatsapp", "kompoz" -> "compose", "rishad" -> "rashid")
                 if len(p) >= 4 and any(
-                    len(x) >= 4 and abs(len(x) - len(p)) <= 2 and SequenceMatcher(None, p, x).ratio() >= 0.78
+                    len(x) >= 4
+                    and abs(len(x) - len(p)) <= 3
+                    and (SequenceMatcher(None, p, x).ratio() >= 0.78 or phonetic_similarity(p, x) >= 0.84)
                     for x in cw
                 ):
                     return True
@@ -330,7 +353,12 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
             s = hit / len(target_words)
     role = c.get("role", "")
     if roles:
-        s = s + 0.3 if role in roles else s * 0.5
+        if role in roles:
+            s = s + 0.3
+        elif role != "text":
+            # OCR elements (`role == "text"`) do not carry native UIA control types, so do
+            # not halve exact text matches when the caller says "To field" or "Send button".
+            s = s * 0.5
     if role == "AXStaticText":
         s *= 0.8
     elif role not in INTERACTIVE:
@@ -404,6 +432,17 @@ def _score_pool(
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
+    # Short literal UI labels whose words are in STOP (e.g. "To", "To field", "On", "In", "At", "For"):
+    # never discard every token to [] — preserve the literal non-role/non-ordinal label tokens!
+    if not content:
+        literal = [
+            t
+            for t in toks
+            if t not in ORDINALS
+            and t not in ROLE_WORDS
+            and t not in {"the", "a", "an", "click", "open", "press", "tap", "please", "that", "this"}
+        ]
+        content = literal or [t for t in toks if t not in ORDINALS and t not in ROLE_WORDS]
     # Dynamically treat words from the active app/window name as container context
     # (never hard-coding app names), falling back to full content if nothing remains.
     win_words = set(words(active_window)) if active_window else set()
@@ -899,10 +938,18 @@ class Resolver:
         return len(self._ax_cache_cands) if self._ax_cache_cands is not None else None
 
     def _found(self, c: dict, via: str, t0: float, score: float, *, ambiguous: tuple[str, ...] = ()) -> Found:
-        rect = (int(c.get("x", 0)), int(c.get("y", 0)), int(c.get("w", 0)), int(c.get("h", 0)))
+        rx, ry, rw, rh = int(c.get("x", 0)), int(c.get("y", 0)), int(c.get("w", 0)), int(c.get("h", 0))
+        rect = (rx, ry, rw, rh)
+        # Keep click point strictly inside tiny hit boxes (e.g. 18x18 close × icons at high DPI).
+        cx = rx + rw // 2
+        cy = ry + rh // 2
+        if rw >= 3:
+            cx = max(rx + 1, min(rx + rw - 1, cx))
+        if rh >= 3:
+            cy = max(ry + 1, min(ry + rh - 1, cy))
         return Found(
-            int(c["x"] + c["w"] / 2),
-            int(c["y"] + c["h"] / 2),
+            cx,
+            cy,
             describe(c),
             via,
             (time.perf_counter() - t0) * 1000,

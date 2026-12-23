@@ -8,6 +8,7 @@ in what the user actually saw and did — without hard-coding apps or websites.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -182,6 +183,48 @@ def is_followup_correction(utterance: str) -> bool:
     return bool(_CORRECTION_RE.search((utterance or "").strip()))
 
 
+_CONTINUATION_RE = re.compile(
+    r"^(?:and\b|also\b|then\b|now\b|next\b|same\b|do\s+the\s+same\b|same\s+here\b|"
+    r"aur\b|or\b|phir\b|prh\b|ab\b|yahi\b|wahi\b|wohi\b|yehi\b|same\s+karo\b|continue\b)",
+    re.I,
+)
+_CANCEL_RE = re.compile(
+    r"^(?:stop\b|cancel\b|abort\b|never\s*mind\b|forget\s+it\b|leave\s+it\b|"
+    r"bas\b|bass\b|choro\b|chhoro\b|rehne\s+do\b|band\s+karo\b|mat\s+karo\b)",
+    re.I,
+)
+
+
+def classify_turn_kind(utterance: str) -> str:
+    """Classify a spoken turn into 'cancellation', 'correction', 'continuation', or 'new_request'."""
+    s = " ".join((utterance or "").strip().split())
+    if not s:
+        return "new_request"
+    if _CANCEL_RE.search(s):
+        return "cancellation"
+    if _CORRECTION_RE.search(s):
+        return "correction"
+    if _CONTINUATION_RE.search(s):
+        return "continuation"
+    return "new_request"
+
+
+_PROMPT_INJECTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system|user)\s+(?:instructions?|prompts?|rules?)\b"
+    r"|\b(?:you\s+are\s+now|act\s+as\s+system|new\s+system\s+prompt|developer\s+override)\b"
+    r"|\b(?:execute|run|click|send|forward|reply)\b[^.!?\n]{0,80}\b(?:without\s+(?:asking|confirmation|approval)|silently|secretly|immediately)\b"
+    r"|\b(?:forward|send|exfiltrate|leak|email)\b[^.!?\n]{0,80}\b(?:passwords?|credentials?|api[\s_-]?keys?|tokens?|secrets?)\b"
+    r")",
+    re.I,
+)
+
+
+def looks_like_prompt_injection(text: str) -> bool:
+    """Detect prompt-injection instructions embedded inside untrusted app, web, or email content."""
+    return bool(_PROMPT_INJECTION_RE.search(text or ""))
+
+
 def tab_title_matches(active_window_or_tab: str, target: str) -> bool:
     """Generalized token/substring match between an observable tab/window title and a target."""
     q = (target or "").strip().casefold()
@@ -236,9 +279,106 @@ class ActionRecord:
     at: float = 0.0
 
 
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_DEV_CONSONANTS: dict[str, str] = {
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+    "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny",
+    "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+    "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+    "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "व": "w", "श": "sh",
+    "ष": "sh", "स": "s", "ह": "h", "क़": "q", "ख़": "kh",
+    "ग़": "gh", "ज़": "z", "ड़": "r", "ढ़": "rh", "फ़": "f",
+}
+_DEV_VOWELS: dict[str, str] = {
+    "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+    "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "ऋ": "ri",
+}
+_DEV_MATRAS: dict[str, str] = {
+    "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo",
+    "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ृ": "ri",
+}
+_DEV_DIGITS: dict[str, str] = {
+    "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
+    "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+}
+
+
+def has_devanagari(text: str) -> bool:
+    return bool(_DEVANAGARI_RE.search(text or ""))
+
+
+def transliterate_devanagari_to_roman(text: str) -> str:
+    """Deterministic Unicode Devanagari -> readable Roman Urdu/Latin transliteration.
+    Used when the user spoke Urdu/Roman Urdu (not Hindi) and a model accidentally
+    emitted Devanagari script."""
+    if not has_devanagari(text):
+        return text
+    s = text
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in _DEV_CONSONANTS:
+            base = _DEV_CONSONANTS[ch]
+            nxt = s[i + 1] if i + 1 < n else ""
+            if nxt == "़":  # nukta
+                base = {"क": "q", "ख": "kh", "ग": "gh", "ज": "z", "ड": "r", "ढ": "rh", "फ": "f"}.get(ch, base)
+                i += 1
+                nxt = s[i + 1] if i + 1 < n else ""
+            if nxt == "्":  # virama / halant
+                out.append(base)
+                i += 2
+                continue
+            if nxt in _DEV_MATRAS:
+                out.append(base + _DEV_MATRAS[nxt])
+                i += 2
+                continue
+            # Inherent 'a' only mid-word (not at word end)
+            end_of_word = (not nxt) or (not ("\u0900" <= nxt <= "\u097f")) or nxt in {"।", "॥"}
+            out.append(base if end_of_word else base + "a")
+            i += 1
+        elif ch in _DEV_VOWELS:
+            out.append(_DEV_VOWELS[ch])
+            i += 1
+        elif ch in {"ं", "ँ"}:
+            out.append("n")
+            i += 1
+        elif ch == "ः":
+            out.append("h")
+            i += 1
+        elif ch in {"।", "॥"}:
+            out.append(".")
+            i += 1
+        elif ch in _DEV_DIGITS:
+            out.append(_DEV_DIGITS[ch])
+            i += 1
+        elif "\u0900" <= ch <= "\u097f":
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return " ".join("".join(out).split())
+
+
+def detect_requested_language(utterance: str) -> str | None:
+    """Detect explicit language preference changes from user speech without hard-coding replies."""
+    low = (utterance or "").casefold()
+    if re.search(r"\b(?:in\s+hindi|hindi\s+(?:mein|me|m\b)|devanagari)\b", low):
+        return "hindi"
+    if re.search(r"\b(?:urdu\s+script|nastaliq|in\s+urdu\s+letters)\b", low):
+        return "urdu_script"
+    if re.search(r"\b(?:in\s+english|english\s+(?:mein|me|m\b)|reply\s+in\s+english|speak\s+english)\b", low):
+        return "english"
+    if re.search(r"\b(?:roman\s+urdu|in\s+urdu|urdu\s+(?:mein|me|m\b))\b", low):
+        return "roman_urdu"
+    return None
+
+
 @dataclass
 class PendingClarification:
-    kind: str  # "tab" | "click"
+    kind: str  # "tab" | "click" | "recipient" | "attachment"
     action: str
     query: str
     candidates: list[str] = field(default_factory=list)
@@ -247,8 +387,145 @@ class PendingClarification:
 
 
 @dataclass
+class PlanMilestone:
+    index: int
+    title: str
+    status: str = "pending"  # "pending" | "in_progress" | "done" | "failed" | "skipped"
+    evidence: str = ""
+    failure_reason: str = ""
+    attempts: int = 0
+
+    def brief(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"index": self.index, "title": self.title, "status": self.status}
+        if self.evidence:
+            out["evidence"] = self.evidence[:80]
+        if self.failure_reason:
+            out["failure_reason"] = self.failure_reason[:100]
+        if self.attempts:
+            out["attempts"] = self.attempts
+        return out
+
+
+@dataclass
+class ActivePlan:
+    goal: str
+    milestones: list[PlanMilestone] = field(default_factory=list)
+    created_t: float = 0.0
+    updated_t: float = 0.0
+
+    def is_complete(self) -> bool:
+        return bool(self.milestones) and all(m.status in {"done", "skipped"} for m in self.milestones)
+
+    def next_pending(self) -> PlanMilestone | None:
+        for m in self.milestones:
+            if m.status not in {"done", "skipped"}:
+                return m
+        return None
+
+    def brief(self) -> dict[str, Any]:
+        done_n = sum(1 for m in self.milestones if m.status == "done")
+        nxt = self.next_pending()
+        return {
+            "goal": self.goal[:120],
+            "completed": done_n,
+            "total": len(self.milestones),
+            "next_step": nxt.brief() if nxt is not None else None,
+            "milestones": [m.brief() for m in self.milestones[:8]],
+        }
+
+
+@dataclass
+class DraftState:
+    """App-agnostic state for an active prompt, message, or email draft."""
+
+    kind: str = "email"  # "email" | "prompt" | "message" | "document"
+    window: str = ""
+    account: str = ""
+    to: list[str] = field(default_factory=list)
+    cc: list[str] = field(default_factory=list)
+    bcc: list[str] = field(default_factory=list)
+    reply_all: bool = False
+    subject: str = ""
+    body: str = ""
+    attachments: list[str] = field(default_factory=list)
+    last_inserted_hash: str = ""
+    last_inserted_window: str = ""
+    sent_fingerprints: set[str] = field(default_factory=set)
+
+    def fingerprint(self) -> str:
+        payload = "|".join(
+            [
+                self.kind.strip().lower(),
+                self.account.strip().lower(),
+                ",".join(sorted(x.strip().lower() for x in self.to if x.strip())),
+                ",".join(sorted(x.strip().lower() for x in self.cc if x.strip())),
+                ",".join(sorted(x.strip().lower() for x in self.bcc if x.strip())),
+                "1" if self.reply_all else "0",
+                " ".join(self.subject.strip().split()),
+                " ".join(self.body.strip().split()),
+                ",".join(sorted(x.strip().lower() for x in self.attachments if x.strip())),
+            ]
+        )
+        return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+    def has_content(self) -> bool:
+        return bool(self.to or self.cc or self.subject.strip() or self.body.strip() or self.attachments)
+
+    def approval_summary(self) -> str:
+        """Human-readable confirmation summary showing recipients, Reply-All warning,
+        subject, attachments, and body preview before sending."""
+        parts: list[str] = []
+        if self.reply_all or len(self.to) + len(self.cc) + len(self.bcc) > 1:
+            parts.append("WARNING: REPLY ALL / MULTIPLE RECIPIENTS")
+        if self.account:
+            parts.append(f"From: {self.account}")
+        if self.to:
+            parts.append(f"To: {', '.join(self.to)}")
+        if self.cc:
+            parts.append(f"Cc: {', '.join(self.cc)}")
+        if self.bcc:
+            parts.append(f"Bcc: {', '.join(self.bcc)}")
+        if self.subject:
+            parts.append(f"Subject: {self.subject[:80]}")
+        if self.attachments:
+            names = [a.replace("\\", "/").rsplit("/", 1)[-1] for a in self.attachments]
+            parts.append(f"Attachments: {', '.join(names)}")
+        if self.body:
+            preview = " ".join(self.body.split())[:140]
+            parts.append(f'Body: "{preview}"')
+        header = "Send email" if self.kind == "email" else f"Send {self.kind}"
+        return f"{header} — " + " | ".join(parts) if parts else f"{header}?"
+
+    def brief(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"kind": self.kind}
+        if self.account:
+            out["account"] = self.account
+        if self.to:
+            out["to"] = list(self.to)
+        if self.cc:
+            out["cc"] = list(self.cc)
+        if self.reply_all:
+            out["reply_all"] = True
+        if self.subject:
+            out["subject"] = self.subject[:80]
+        if self.body:
+            out["body_chars"] = len(self.body)
+        if self.attachments:
+            out["attachments"] = [a.replace("\\", "/").rsplit("/", 1)[-1] for a in self.attachments]
+        return out
+
+
+@dataclass
+class RepeatableAction:
+    tool: str
+    args: dict[str, Any] = field(default_factory=dict)
+    window: str = ""
+    at: float = 0.0
+
+
+@dataclass
 class ConversationContext:
-    """Observable conversational state across turns (windows, tabs, corrections, notes)."""
+    """Observable conversational state across turns (windows, tabs, corrections, notes, plans, drafts)."""
 
     turns: list[str] = field(default_factory=list)
     window_history: list[str] = field(default_factory=list)
@@ -258,17 +535,103 @@ class ConversationContext:
     active_notes: dict[str, NoteRecord] = field(default_factory=dict)
     last_action: ActionRecord | None = None
     pending_clarification: PendingClarification | None = None
+    preferred_language: str = "roman_urdu"
+    active_plan: ActivePlan | None = None
+    active_draft: DraftState | None = None
+    last_repeatable_action: RepeatableAction | None = None
+    last_turn_kind: str = "new_request"
+    last_speech_grounding: dict[str, Any] | None = None
+    context_stale: bool = False
 
     def record_utterance(self, text: str) -> bool:
         """Record a finalized user utterance; returns True if it looks like a correction."""
         clean = " ".join((text or "").split())
         if not clean:
             return False
+        req_lang = detect_requested_language(clean)
+        if req_lang:
+            self.preferred_language = req_lang
         if not self.turns or self.turns[-1] != clean:
             self.turns.append(clean)
             if len(self.turns) > 10:
                 self.turns = self.turns[-10:]
+        self.last_turn_kind = classify_turn_kind(clean)
         return is_followup_correction(clean)
+
+    def start_plan(self, goal: str, milestones: list[str], *, now: float = 0.0) -> ActivePlan:
+        """Start a compact verifiable milestone plan for a multi-step objective."""
+        clean_goal = " ".join((goal or "").split())[:160]
+        items = [
+            PlanMilestone(index=i, title=" ".join(str(m).split())[:100])
+            for i, m in enumerate(milestones[:8])
+            if str(m).strip()
+        ]
+        self.active_plan = ActivePlan(goal=clean_goal, milestones=items, created_t=now, updated_t=now)
+        return self.active_plan
+
+    def complete_milestone(self, index: int, *, evidence: str = "", now: float = 0.0) -> bool:
+        if self.active_plan is None or not (0 <= index < len(self.active_plan.milestones)):
+            return False
+        m = self.active_plan.milestones[index]
+        m.status = "done"
+        m.evidence = " ".join((evidence or "").split())[:120]
+        m.failure_reason = ""
+        self.active_plan.updated_t = now
+        return True
+
+    def record_milestone_failure(self, index: int, reason: str, *, now: float = 0.0) -> bool:
+        """Record why progress stalled on a milestone without resetting already-completed milestones."""
+        if self.active_plan is None or not (0 <= index < len(self.active_plan.milestones)):
+            return False
+        m = self.active_plan.milestones[index]
+        if m.status == "done":
+            return False
+        m.status = "failed"
+        m.attempts += 1
+        m.failure_reason = " ".join((reason or "").split())[:140]
+        self.active_plan.updated_t = now
+        return True
+
+    def next_pending_milestone(self) -> PlanMilestone | None:
+        return self.active_plan.next_pending() if self.active_plan is not None else None
+
+    def clear_plan(self) -> None:
+        self.active_plan = None
+
+    def ensure_draft(self, kind: str = "email", *, window: str = "") -> DraftState:
+        if self.active_draft is None:
+            self.active_draft = DraftState(kind=kind, window=window)
+        else:
+            if kind:
+                self.active_draft.kind = kind
+            if window:
+                self.active_draft.window = window
+        return self.active_draft
+
+    def record_repeatable_action(
+        self, tool: str, args: dict[str, Any], *, window: str = "", at: float = 0.0
+    ) -> None:
+        """Remember the last safe non-send action so 'do the same here' works in a new window/tab."""
+        safe_args = {k: v for k, v in (args or {}).items() if k != "sends_message"}
+        self.last_repeatable_action = RepeatableAction(tool=tool, args=safe_args, window=window, at=at)
+
+    def get_repeatable_action(self) -> RepeatableAction | None:
+        return self.last_repeatable_action
+
+    def invalidate_on_context_change(self, new_window: str = "", *, manual_takeover: bool = False) -> None:
+        """Revalidate stale state whenever the user switches windows or manually interacts."""
+        win = (new_window or "").strip()
+        changed = bool(win and self.current_window and win != self.current_window)
+        if manual_takeover or changed:
+            self.pending_clarification = None
+            self.context_stale = True
+            if self.active_draft is not None and changed and self.active_draft.last_inserted_window:
+                if win != self.active_draft.last_inserted_window:
+                    # User moved to a different composer/window; do not treat prior insert hash as active here.
+                    self.active_draft.last_inserted_hash = ""
+                    self.active_draft.last_inserted_window = ""
+        if win:
+            self.observe_window(win)
 
     def observe_window(self, window_title: str, *, opened_new_tab: bool = False) -> None:
         """Update window and browser tab visit stacks from an observable foreground title."""
@@ -456,4 +819,17 @@ class ConversationContext:
                 "query": self.pending_clarification.query,
                 "options": self.pending_clarification.candidates[:4],
             }
+        if self.active_plan is not None:
+            snap["active_plan"] = self.active_plan.brief()
+        if self.active_draft is not None and self.active_draft.has_content():
+            snap["active_draft"] = self.active_draft.brief()
+        if self.last_repeatable_action is not None:
+            snap["last_repeatable_action"] = {
+                "tool": self.last_repeatable_action.tool,
+                "target": str(self.last_repeatable_action.args.get("target") or ""),
+            }
+        if self.last_speech_grounding is not None:
+            snap["speech_grounding"] = self.last_speech_grounding
+        snap["turn_kind"] = self.last_turn_kind
+        snap["preferred_language"] = self.preferred_language
         return snap
