@@ -10,10 +10,9 @@ import { api, applyTheme, type BuddyState, type SessionSnapshot } from "../lib/t
  */
 export function VoiceOrb() {
   const [snap, setSnap] = useState<SessionSnapshot | null>(null);
-  const [micLevel, setMicLevel] = useState(0);
   const pillRef = useRef<HTMLDivElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
   const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const resizeTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     api.getSnapshot().then(setSnap).catch(() => {});
@@ -21,35 +20,42 @@ export function VoiceOrb() {
     const un1 = api.onSnapshot((s) => {
       setSnap(s);
     });
-    const un2 = api.onMicLevel(setMicLevel);
     return () => {
       un1.then((fn) => fn());
-      un2.then((fn) => fn());
     };
   }, []);
 
   useEffect(() => {
     const el = pillRef.current;
-    const wrap = contentRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const sync = () => {
-      const rect = el.getBoundingClientRect();
-      const wrapRect = wrap ? wrap.getBoundingClientRect() : null;
-      const targetW = Math.max(118, Math.min(244, Math.ceil(rect.width) + 14));
-      // Measure actual rendered height + generous shadow breathing room so the bottom
-      // of the pill is NEVER clipped at any Windows DPI scaling (100%–200%).
-      const measuredH = wrapRect ? Math.ceil(wrapRect.height) + 12 : 96;
-      const targetH = Math.max(92, Math.min(108, measuredH));
-      if (Math.abs(targetW - lastSizeRef.current.w) >= 3 || Math.abs(targetH - lastSizeRef.current.h) >= 2) {
-        lastSizeRef.current = { w: targetW, h: targetH };
-        api.resizeOrb(targetW, targetH).catch(() => {});
-      }
+    const isBusy = snap?.buddy_state === "working" || snap?.buddy_state === "thinking";
+    const scheduleSync = () => {
+      window.clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = window.setTimeout(() => {
+        const rect = el.getBoundingClientRect();
+        // Snap width to stable 16px buckets with hysteresis so rapid label updates
+        // ("Working..." <-> "Dragging...") NEVER vibrate the Win32 orb window!
+        const rawW = Math.max(136, Math.min(244, Math.ceil(rect.width) + 18));
+        const targetW = Math.ceil(rawW / 16) * 16;
+        const targetH = 98;
+        const prevW = lastSizeRef.current.w;
+        const prevH = lastSizeRef.current.h;
+        const shouldGrow = prevW === 0 || targetW > prevW + 4;
+        const shouldShrink = !isBusy && prevW > 0 && prevW - targetW >= 24;
+        if (shouldGrow || shouldShrink || prevH !== targetH) {
+          const nextW = shouldGrow || shouldShrink ? targetW : prevW;
+          lastSizeRef.current = { w: nextW, h: targetH };
+          api.resizeOrb(nextW, targetH).catch(() => {});
+        }
+      }, 130);
     };
-    sync();
-    const ro = new ResizeObserver(sync);
+    scheduleSync();
+    const ro = new ResizeObserver(scheduleSync);
     ro.observe(el);
-    if (wrap) ro.observe(wrap);
-    return () => ro.disconnect();
+    return () => {
+      window.clearTimeout(resizeTimerRef.current);
+      ro.disconnect();
+    };
   }, [snap?.label, snap?.detail, snap?.buddy_state, snap?.live_on, snap?.ptt_active]);
 
   const rawState = (snap?.buddy_state ?? "idle") as BuddyState;
@@ -110,9 +116,9 @@ export function VoiceOrb() {
             : "var(--ff-landed)";
 
   return (
-    <div className="w-full h-full flex flex-col items-center justify-start pt-1 pb-2 bg-transparent select-none">
-      <div ref={contentRef} className="flex flex-col items-center">
-      {/* Floating cute flame mascot right above the status pill */}
+    <div className="w-full h-full flex flex-col items-center justify-start pt-1 pb-2 bg-transparent select-none overflow-hidden">
+      <div className="flex flex-col items-center">
+      {/* Floating flame mascot right above the status pill (calm, zero vibration) */}
       <button
         type="button"
         onClick={() => api.toggleLiveVoice().catch(() => {})}
@@ -123,13 +129,13 @@ export function VoiceOrb() {
         className="no-drag relative flex items-center justify-center cursor-pointer focus:outline-none transition-transform active:scale-95"
         title={liveOn ? "Click to stop live voice (Right-click for Launcher)" : "Click to start live voice"}
       >
-        <DropBuddy state={buddyState} size={38} micLevel={micLevel} />
+        <DropBuddy state={buddyState} size={38} />
       </button>
 
       {/* Sleek compact matte status pill: [• Status ■] */}
       <div
         ref={pillRef}
-        data-tauri-drag-region className="ff-orb drag-region mt-1 h-[28px] pl-3 pr-1.5 rounded-full flex items-center gap-2 border ff-card-shadow"
+        data-tauri-drag-region className="ff-orb drag-region mt-1 h-[28px] min-w-[118px] pl-3 pr-1.5 rounded-full flex items-center justify-between gap-2 border ff-card-shadow"
         style={{
           background: "var(--ff-pill-bg)",
           borderColor: active ? "rgba(255, 112, 92, 0.52)" : "var(--ff-hairline-strong)",

@@ -2625,6 +2625,93 @@ def test_voice_controlled_end_session_teardown_idempotency_and_scope():
     asyncio.run(run())
 
 
+def test_launch_polish_honest_close_new_tab_fast_path_and_draw_honesty():
+    """Regression suite for issues observed in live screen recording (2026-12-23):
+    - Closing an app that stays open (e.g. Paint Save/Don't Save dialog) via
+      manage_window(close) OR press_key(alt+f4) MUST report verified=False,
+      still_open=True, do_not_claim_done=True instead of falsely claiming closed.
+    - Populated New Tab after recent_nav with model (x, y) acts immediately in <100ms
+      instead of stalling 4.5s showing 'Waiting...'.
+    - Multi-part drawing (e.g. trunk drawn without foliage) sets do_not_claim_done=True
+      and flags near_toolbar_warning if strokes enter the top ribbon zone.
+    """
+    import time
+    from freefall.live.resolve import Resolver
+
+    async def run():
+        # 1. Close honesty: when Paint remains active after close / alt+f4, NEVER report verified=True!
+        s1, a1 = windows_agent()
+        s1.state = {"frontmost_app": "Untitled - Paint"}
+        s1.ring.push(Frame(b"p0", 1280, 720, 1.0, seq=2, changed=True))
+        async def act_stay_open(lines):
+            # Window stayed open (e.g. Save/Don't Save dialog appeared inside Paint)
+            s1.ring.push(Frame(b"p1", 1280, 720, s1.clock.now() + 0.01, seq=s1.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        s1.live_act.side_effect = act_stay_open
+        r_cl = await a1.tool_manage_window(action="close", target="Paint")
+        assert r_cl["ok"] is True
+        assert r_cl["verified"] is False and r_cl.get("still_open") is True and r_cl.get("do_not_claim_done") is True
+
+        r_f4 = await a1.tool_press_key("alt+f4")
+        assert r_f4["ok"] is True
+        assert r_f4["verified"] is False and r_f4.get("still_open") is True and r_f4.get("do_not_claim_done") is True
+
+        # Once Paint actually closes and active window switches away, verified=True & still_open=False!
+        async def act_actually_closed(lines):
+            s1.state["frontmost_app"] = "YouTube - Google Chrome"
+            s1.ring.push(Frame(b"p2", 1280, 720, s1.clock.now() + 0.01, seq=s1.ring.seq + 1, changed=True))
+            return [lines[0] + " (ok)"]
+        s1.live_act.side_effect = act_actually_closed
+        r_cl2 = await a1.tool_manage_window(action="close", target="Paint")
+        assert r_cl2["ok"] is True and r_cl2["verified"] is True and r_cl2.get("still_open") is False
+
+        # 2. Loaded New Tab fast path: after recent_nav with >=3 visible controls and (x, y) hint,
+        #    _resolve_point resolves immediately (< 100ms) instead of stalling 4.5s!
+        s2, a2 = windows_agent()
+        s2.state = {"frontmost_app": "New Tab - Google Chrome"}
+        s2.ring.push(Frame(b"nt0", 1280, 720, s2.clock.now(), seq=2, changed=True))
+        a2.last_nav_t = s2.clock.now()  # just opened New Tab!
+        a2.ready_wait_s = 2.0
+        async def ax_loaded_new_tab():
+            return [
+                {"role": "text", "title": "Gmail", "x": 1100, "y": 110, "w": 45, "h": 20},
+                {"role": "text", "title": "Images", "x": 1160, "y": 110, "w": 55, "h": 20},
+                {"role": "text", "title": "Google", "x": 580, "y": 240, "w": 120, "h": 48},
+                {"role": "button", "title": "Customize Chrome", "x": 1140, "y": 660, "w": 120, "h": 28},
+            ]
+        a2.resolver = Resolver(ax_loaded_new_tab, None, s2.ring.newest, ring=s2.ring)
+        t0 = time.perf_counter()
+        found, err = await a2._resolve_point("Chrome address bar", 350, 75)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert err is None and found is not None
+        assert elapsed_ms < 200.0, f"loaded New Tab should NOT stall waiting, took {elapsed_ms:.1f}ms"
+
+        # 3. Drawing honesty: partial tree (trunk only) sets do_not_claim_done=True & near_toolbar_warning!
+        s3, a3 = windows_agent()
+        s3.ring.push(Frame(b"d0", 1280, 720, 1.0, seq=2, changed=True))
+        async def act_draw(lines):
+            s3.ring.push(Frame(b"d1", 1280, 720, s3.clock.now() + 0.01, seq=s3.ring.seq + 1, changed=True))
+            return [ln + " (ok)" for ln in lines]
+        s3.live_act.side_effect = act_draw
+        await a3.tool_manage_plan(
+            action="start",
+            goal="Draw a tree",
+            required_components=["trunk", "foliage"],
+            completion_criterion="Both trunk and leaves/foliage are visibly drawn.",
+        )
+        r_tr = await a3.tool_draw_strokes(
+            strokes=[[[750, 160], [750, 620], [790, 620], [790, 160], [750, 160]]],
+            component="trunk",
+        )
+        assert r_tr["ok"] is True and r_tr["objective_complete"] is False
+        assert r_tr.get("do_not_claim_done") is True
+        assert r_tr.get("near_toolbar_warning") is True
+        assert r_tr.get("missing_components") == ["foliage"]
+
+    asyncio.run(run())
+
+
+
 
 
 

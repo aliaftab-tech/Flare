@@ -141,14 +141,14 @@ export function Overlay() {
       }
       const dpr = window.devicePixelRatio || 1;
       const fallbackX = Math.round(window.innerWidth * 0.5);
-      // Skydive-style default placement: centered slightly below Flare's top-center indicator
-      const fallbackY = 128;
+      // Skydive-style default placement: centered cleanly below Flare's top-center indicator
+      const fallbackY = 114;
       const rawX = typeof msg.x === "number" ? msg.x / dpr : fallbackX;
       const rawY = typeof msg.y === "number" ? msg.y / dpr - 56 : fallbackY;
       const lx = Math.max(180, Math.min(window.innerWidth - 180, rawX));
-      const ly = Math.max(118, Math.min(window.innerHeight - 96, rawY));
+      const ly = Math.max(108, Math.min(window.innerHeight - 96, rawY));
       const id = saySeq++;
-      setSayBubble({ id, fullText: clean, shownChars: 2, x: lx, y: ly });
+      setSayBubble({ id, fullText: clean, shownChars: 4, x: lx, y: ly });
       sayStreamTimer = window.setInterval(() => {
         setSayBubble((prev) => {
           if (!prev || prev.id !== id) return prev;
@@ -156,9 +156,9 @@ export function Overlay() {
             window.clearInterval(sayStreamTimer);
             return prev;
           }
-          return { ...prev, shownChars: Math.min(prev.fullText.length, prev.shownChars + 2) };
+          return { ...prev, shownChars: Math.min(prev.fullText.length, prev.shownChars + 4) };
         });
-      }, 28);
+      }, 18);
       const holdMs = Math.max(3600, Math.min(7200, clean.length * 65 + 2200));
       sayFadeTimer = window.setTimeout(() => {
         setSayBubble((prev) => (prev && prev.id === id ? null : prev));
@@ -472,18 +472,20 @@ export function Overlay() {
       {/* Skydive-style borderless streaming on-screen text answer */}
       {sayBubble && (
         <div
-          className="absolute pointer-events-none select-none px-3.5 py-1.5 rounded-full transition-opacity duration-300"
+          className="absolute pointer-events-none select-none px-4 py-2 rounded-2xl transition-opacity duration-200"
           style={{
             left: sayBubble.x,
             top: sayBubble.y,
-            transform: "translate(-50%, -50%)",
-            maxWidth: "min(480px, 72vw)",
-            background: "rgba(18, 19, 24, 0.78)",
-            backdropFilter: "blur(10px)",
+            transform: "translate(-50%, 0)",
+            maxWidth: "min(540px, 76vw)",
+            whiteSpace: "pre-wrap",
+            textAlign: "center",
+            background: "rgba(18, 19, 24, 0.84)",
+            backdropFilter: "blur(12px)",
             border: "1px solid rgba(255, 255, 255, 0.14)",
-            boxShadow: "0 8px 24px rgba(0, 0, 0, 0.34)",
+            boxShadow: "0 10px 28px rgba(0, 0, 0, 0.38)",
             color: "#F8F8FA",
-            fontSize: 14,
+            fontSize: 13.5,
             fontWeight: 500,
             lineHeight: 1.45,
             fontFamily: "'Segoe UI Variable', 'Segoe UI', 'Nirmala UI', 'Tahoma', system-ui, sans-serif",

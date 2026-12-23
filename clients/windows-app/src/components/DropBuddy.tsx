@@ -126,9 +126,7 @@ export function MascotSvg({
     ? "ff-mascot-click"
     : expression === "thinking"
       ? "ff-mascot-curious"
-      : isError
-        ? "ff-shake"
-        : "";
+      : "";
 
   // Preserve the Freefall orange-to-red identity; subtle warm shift for paused/error.
   const s0 = isError ? "#FF9F7A" : isPaused ? "#FFE082" : "#FFD469";
@@ -222,14 +220,12 @@ export function DropMark({ size = 20 }: { size?: number }) {
 export function DropBuddy({
   state = "idle",
   size = 42,
-  micLevel = 0,
 }: {
   state?: BuddyState;
   size?: number;
   micLevel?: number;
 }) {
   const isListening = state === "listening";
-  const ringScale = isListening ? 1 + Math.min(micLevel * 0.4, 0.32) : 1;
 
   return (
     <div
@@ -239,29 +235,26 @@ export function DropBuddy({
       {isListening && (
         <>
           <span
-            className="ff-ring-pulse absolute rounded-full border-[2.5px]"
+            className="ff-ring-pulse absolute rounded-full border-[2px] pointer-events-none"
             style={{
-              width: size * 0.9,
-              height: size * 0.9,
-              borderColor: "rgba(255, 114, 70, 0.52)",
-              transform: `scale(${ringScale})`,
+              width: size * 0.88,
+              height: size * 0.88,
+              borderColor: "rgba(255, 114, 70, 0.44)",
             }}
           />
           <span
-            className="ff-ring-pulse-delay absolute rounded-full border-[2.5px]"
+            className="ff-ring-pulse-delay absolute rounded-full border-[2px] pointer-events-none"
             style={{
-              width: size * 0.9,
-              height: size * 0.9,
-              borderColor: "rgba(255, 114, 70, 0.30)",
+              width: size * 0.88,
+              height: size * 0.88,
+              borderColor: "rgba(255, 114, 70, 0.24)",
             }}
           />
         </>
       )}
       <span
         style={{
-          filter: "drop-shadow(0 2px 10px rgba(255, 102, 42, 0.38))",
-          transform: isListening ? `scale(${1 + Math.min(micLevel * 0.12, 0.1)})` : undefined,
-          transition: "transform 80ms ease-out",
+          filter: "drop-shadow(0 2px 10px rgba(255, 102, 42, 0.36))",
         }}
       >
         <MascotSvg size={size} expression={state} idPrefix={`ff-db-${state}`} />
